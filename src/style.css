@@ -1,0 +1,120 @@
+@import "tailwindcss";
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+  font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 关闭带点/斜杠零字形变体，确保大号数字纯粹干净 */
+.font-num {
+  font-family: "Segoe UI Variable Display", "Inter", "Segoe UI", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "zero" 0, "tnum" 1;
+}
+
+.font-tech {
+  font-family: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "zero" 0;
+}
+
+/* 主题 1: 曜石黑 Obsidian — 一体化阳极氧化暗黑机身 */
+.surface-obsidian {
+  background: linear-gradient(180deg, #1b1d24 0%, #12141a 56%, #0c0e13 100%);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.65),
+    0 8px 20px -4px rgba(0, 0, 0, 0.62);
+}
+
+/* 主题 2: 暖白陶 Alabaster (field) — 博朗/OP-1 极简一体化磨砂陶瓷机身 */
+.surface-field {
+  background: linear-gradient(180deg, #f9f8f4 0%, #efede7 58%, #e6e4dc 100%);
+  border: 1px solid rgba(24, 24, 27, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.08),
+    0 8px 18px -4px rgba(0, 0, 0, 0.24);
+}
+
+/* 示波器精密凹槽（与机身同材质柔和内嵌，不再产生生硬黑洞割裂感） */
+.scope-well-obsidian {
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.42) 0%, rgba(0, 0, 0, 0.26) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.5);
+}
+
+.scope-well-field {
+  background: linear-gradient(180deg, rgba(24, 24, 27, 0.055) 0%, rgba(24, 24, 27, 0.03) 100%);
+  border: 1px solid rgba(24, 24, 27, 0.075);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+/* 轻质精密按压反馈 */
+.tactile-btn {
+  transition:
+    transform 80ms ease,
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.tactile-btn:active {
+  transform: translateY(0.5px) scale(0.97);
+}
+
+/* 歌词切句克制上滑淡入（Apple Music 同款轻量纵移） */
+.lyric-rise-enter-active,
+.lyric-rise-leave-active {
+  transition:
+    opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lyric-rise-enter-from {
+  opacity: 0;
+  transform: translateY(5px);
+}
+
+.lyric-rise-leave-to {
+  opacity: 0;
+  transform: translateY(-5px);
+}
+
+/* 前奏 / 间奏柔和三点呼吸节奏 */
+@keyframes lyric-breathe {
+  0%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scale(1.1);
+  }
+}
+
+.lyric-dot {
+  animation: lyric-breathe 1.35s ease-in-out infinite;
+}
+
+.lyric-dot-2 {
+  animation-delay: 0.22s;
+}
+
+.lyric-dot-3 {
+  animation-delay: 0.44s;
+}
