@@ -1,15 +1,20 @@
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 #[cfg(windows)]
 use std::ffi::c_void;
 #[cfg(windows)]
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+#[cfg(windows)]
 use windows::Media::Control::{
-    GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
-    GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
+    GlobalSystemMediaTransportControlsSessionManager,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
+    PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
 #[cfg(windows)]
 use windows::Storage::Streams::DataReader;
@@ -21,13 +26,18 @@ use windows::Win32::Media::Audio::{
 };
 #[cfg(windows)]
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_MULTITHREADED,
 };
 
 const BAND_COUNT: usize = 20;
 const FFT_WINDOW: usize = 512;
 #[cfg(windows)]
 const WINRT_UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+#[cfg(windows)]
+const MAX_THUMBNAIL_BYTES: usize = 512 * 1024;
+#[cfg(windows)]
+const MAX_COVER_RETRIES: u8 = 2;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +55,8 @@ pub struct MediaInfoPayload {
     /// SMTC LastUpdatedTime 对应的 Unix 毫秒时间戳（用于精确还原真实播放进度）
     pub anchor_wall_ms: u64,
     pub cover_data_url: Option<String>,
+    /// 为 true 时表示封面与上一帧完全一致，前端复用本地已缓存封面，避免每次进度更新重复经 IPC 序列化数百 KB Base64
+    pub cover_unchanged: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,9 +68,24 @@ pub struct AudioSpectrumPayload {
     pub active: bool,
 }
 
+#[derive(Debug)]
+enum SmtcSignal {
+    SessionsChanged,
+    MediaPropertiesChanged,
+    PlaybackOrTimelineChanged,
+    Control {
+        action: &'static str,
+        reply: Sender<bool>,
+    },
+    Shutdown,
+}
+
 pub struct MusicState {
     pub current_media: Mutex<MediaInfoPayload>,
     pub media_playing: Arc<AtomicBool>,
+    /// 窗口可见且未被全屏游戏暂停时为 true；隐藏到托盘或全屏时为 false，自动休眠 WASAPI Loopback
+    pub hud_visible: Arc<AtomicBool>,
+    smtc_tx: Mutex<Option<Sender<SmtcSignal>>>,
 }
 
 impl Default for MusicState {
@@ -66,6 +93,66 @@ impl Default for MusicState {
         Self {
             current_media: Mutex::new(MediaInfoPayload::default()),
             media_playing: Arc::new(AtomicBool::new(false)),
+            hud_visible: Arc::new(AtomicBool::new(true)),
+            smtc_tx: Mutex::new(None),
+        }
+    }
+}
+
+impl MusicState {
+    pub fn send_control(&self, action: &'static str) -> bool {
+        let tx = {
+            let Ok(guard) = self.smtc_tx.lock() else {
+                return false;
+            };
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            return false;
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if tx
+            .send(SmtcSignal::Control {
+                action,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx
+            .recv_timeout(Duration::from_millis(1200))
+            .unwrap_or(false)
+    }
+
+    pub fn shutdown(&self) {
+        if let Ok(guard) = self.smtc_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(SmtcSignal::Shutdown);
+            }
+        }
+    }
+}
+
+/// RAII COM 初始化守卫，保证每个工作线程退出时严格配对 CoUninitialize，防止 COM 线程套间资源泄漏
+#[cfg(windows)]
+struct ComGuard(bool);
+
+#[cfg(windows)]
+impl ComGuard {
+    fn init_mta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
         }
     }
 }
@@ -96,14 +183,17 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// 严格校验图片文件魔数，仅放行安全的 PNG / JPEG / WebP 缩略图
 #[cfg(windows)]
-fn detect_image_mime(bytes: &[u8]) -> &'static str {
+fn detect_safe_image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
-        "image/png"
+        Some("image/png")
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some("image/jpeg")
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "image/webp"
+        Some("image/webp")
     } else {
-        "image/jpeg"
+        None
     }
 }
 
@@ -117,10 +207,26 @@ fn friendly_source_name(app_id_lower: &str) -> String {
         "网易云音乐".into()
     } else if app_id_lower.contains("qqmusic") {
         "QQ音乐".into()
+    } else if app_id_lower.contains("kugou") {
+        "酷狗音乐".into()
+    } else if app_id_lower.contains("kuwo") {
+        "酷我音乐".into()
+    } else if app_id_lower.contains("soda") || app_id_lower.contains("qishui") {
+        "汽水音乐".into()
+    } else if app_id_lower.contains("lx-music") || app_id_lower.contains("lxmusic") {
+        "LX Music".into()
+    } else if app_id_lower.contains("musicbee") {
+        "MusicBee".into()
+    } else if app_id_lower.contains("aimp") {
+        "AIMP".into()
+    } else if app_id_lower.contains("potplayer") {
+        "PotPlayer".into()
     } else if app_id_lower.contains("cider") {
         "Cider".into()
     } else if app_id_lower.contains("foobar") {
         "foobar2000".into()
+    } else if app_id_lower.contains("tidal") {
+        "Tidal".into()
     } else if app_id_lower.contains("chrome")
         || app_id_lower.contains("msedge")
         || app_id_lower.contains("firefox")
@@ -176,6 +282,13 @@ fn score_session(session: &GlobalSystemMediaTransportControlsSession) -> i32 {
     } else if app_id.contains("spotify")
         || app_id.contains("cloudmusic")
         || app_id.contains("qqmusic")
+        || app_id.contains("kugou")
+        || app_id.contains("kuwo")
+        || app_id.contains("soda")
+        || app_id.contains("qishui")
+        || app_id.contains("lx-music")
+        || app_id.contains("musicbee")
+        || app_id.contains("aimp")
         || app_id.contains("music")
         || app_id.contains("foobar")
         || app_id.contains("cider")
@@ -186,31 +299,25 @@ fn score_session(session: &GlobalSystemMediaTransportControlsSession) -> i32 {
     score
 }
 
-/// 遍历全部 SMTC 会话并按权重选出最佳音乐会话（优先锁定正在播放的 Apple Music）
 #[cfg(windows)]
-fn select_best_smtc_session() -> Option<GlobalSystemMediaTransportControlsSession> {
-    let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-        .ok()?
-        .get()
-        .ok()?;
-
-    if let Ok(sessions) = mgr.GetSessions() {
-        let count = sessions.Size().unwrap_or(0);
-        let mut best: Option<(i32, GlobalSystemMediaTransportControlsSession)> = None;
-        for i in 0..count {
-            if let Ok(s) = sessions.GetAt(i) {
-                let sc = score_session(&s);
-                if best.as_ref().map(|(b, _)| sc > *b).unwrap_or(true) {
-                    best = Some((sc, s));
-                }
+fn pick_best_session_from_mgr(
+    mgr: &GlobalSystemMediaTransportControlsSessionManager,
+) -> Result<Option<GlobalSystemMediaTransportControlsSession>, windows::core::Error> {
+    let sessions = mgr.GetSessions()?;
+    let count = sessions.Size().unwrap_or(0);
+    let mut best: Option<(i32, GlobalSystemMediaTransportControlsSession)> = None;
+    for i in 0..count {
+        if let Ok(s) = sessions.GetAt(i) {
+            let sc = score_session(&s);
+            if best.as_ref().map(|(b, _)| sc > *b).unwrap_or(true) {
+                best = Some((sc, s));
             }
         }
-        if let Some((_, s)) = best {
-            return Some(s);
-        }
     }
-
-    mgr.GetCurrentSession().ok()
+    if let Some((_, s)) = best {
+        return Ok(Some(s));
+    }
+    Ok(mgr.GetCurrentSession().ok())
 }
 
 #[cfg(windows)]
@@ -220,46 +327,24 @@ fn read_thumbnail_data_url(
     let thumb_ref = props.Thumbnail().ok()?;
     let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
     let size = stream.Size().ok()? as usize;
-    if size == 0 || size > 1_048_576 {
+    if size == 0 || size > MAX_THUMBNAIL_BYTES {
         return None;
     }
     let input = stream.GetInputStreamAt(0).ok()?;
     let reader = DataReader::CreateDataReader(&input).ok()?;
     let loaded = reader.LoadAsync(size as u32).ok()?.get().ok()? as usize;
-    if loaded == 0 {
+    if loaded == 0 || loaded > MAX_THUMBNAIL_BYTES {
         return None;
     }
     let mut bytes = vec![0u8; loaded];
     reader.ReadBytes(&mut bytes).ok()?;
-    let mime = detect_image_mime(&bytes);
+    let mime = detect_safe_image_mime(&bytes)?;
     Some(format!("data:{mime};base64,{}", base64_encode(&bytes)))
 }
 
 #[cfg(windows)]
-fn read_media_info_with_cover_cache(
-    cached_track_key: &mut String,
-    cached_cover: &mut Option<String>,
-) -> MediaInfoPayload {
-    let Some(session) = select_best_smtc_session() else {
-        cached_track_key.clear();
-        *cached_cover = None;
-        return MediaInfoPayload::default();
-    };
-
-    let app_id_lower = session
-        .SourceAppUserModelId()
-        .map(|s| s.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    let source_app = friendly_source_name(&app_id_lower);
-
-    let is_playing = session
-        .GetPlaybackInfo()
-        .ok()
-        .and_then(|info| info.PlaybackStatus().ok())
-        .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-        .unwrap_or(false);
-
-    let (position_ms, duration_ms, anchor_wall_ms) = session
+fn read_timeline(session: &GlobalSystemMediaTransportControlsSession) -> (u64, u64, u64) {
+    session
         .GetTimelineProperties()
         .ok()
         .map(|tl| {
@@ -287,9 +372,181 @@ fn read_media_info_with_cover_cache(
                 wall_ms,
             )
         })
-        .unwrap_or((0, 0, 0));
+        .unwrap_or((0, 0, 0))
+}
 
-    let props_opt = session
+#[cfg(windows)]
+fn read_is_playing(session: &GlobalSystemMediaTransportControlsSession) -> bool {
+    session
+        .GetPlaybackInfo()
+        .ok()
+        .and_then(|info| info.PlaybackStatus().ok())
+        .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+        .unwrap_or(false)
+}
+
+/// 持有已订阅事件的 SMTC Session 并在切换/退出时自动反注册事件 Token，杜绝 WinRT 回调与线程泄漏
+#[cfg(windows)]
+struct BoundSession {
+    session: GlobalSystemMediaTransportControlsSession,
+    app_id_lower: String,
+    source_app: String,
+    media_props_token: Option<EventRegistrationToken>,
+    playback_token: Option<EventRegistrationToken>,
+    timeline_token: Option<EventRegistrationToken>,
+}
+
+#[cfg(windows)]
+impl BoundSession {
+    fn bind(session: GlobalSystemMediaTransportControlsSession, tx: &Sender<SmtcSignal>) -> Self {
+        let app_id_lower = session
+            .SourceAppUserModelId()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let source_app = friendly_source_name(&app_id_lower);
+
+        let tx_props = tx.clone();
+        let media_props_token = session
+            .MediaPropertiesChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                MediaPropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx_props.send(SmtcSignal::MediaPropertiesChanged);
+                Ok(())
+            }))
+            .ok();
+
+        let tx_play = tx.clone();
+        let playback_token = session
+            .PlaybackInfoChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                PlaybackInfoChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx_play.send(SmtcSignal::PlaybackOrTimelineChanged);
+                Ok(())
+            }))
+            .ok();
+
+        let tx_tl = tx.clone();
+        let timeline_token = session
+            .TimelinePropertiesChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                TimelinePropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx_tl.send(SmtcSignal::PlaybackOrTimelineChanged);
+                Ok(())
+            }))
+            .ok();
+
+        Self {
+            session,
+            app_id_lower,
+            source_app,
+            media_props_token,
+            playback_token,
+            timeline_token,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BoundSession {
+    fn drop(&mut self) {
+        if let Some(tok) = self.media_props_token.take() {
+            let _ = self.session.RemoveMediaPropertiesChanged(tok);
+        }
+        if let Some(tok) = self.playback_token.take() {
+            let _ = self.session.RemovePlaybackInfoChanged(tok);
+        }
+        if let Some(tok) = self.timeline_token.take() {
+            let _ = self.session.RemoveTimelinePropertiesChanged(tok);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct BoundManager {
+    mgr: GlobalSystemMediaTransportControlsSessionManager,
+    sessions_token: Option<EventRegistrationToken>,
+    current_token: Option<EventRegistrationToken>,
+}
+
+#[cfg(windows)]
+impl BoundManager {
+    fn acquire(tx: &Sender<SmtcSignal>) -> Option<Self> {
+        let mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .ok()?
+            .get()
+            .ok()?;
+
+        let tx_s = tx.clone();
+        let sessions_token = mgr
+            .SessionsChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSessionManager,
+                SessionsChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx_s.send(SmtcSignal::SessionsChanged);
+                Ok(())
+            }))
+            .ok();
+
+        let tx_c = tx.clone();
+        let current_token = mgr
+            .CurrentSessionChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSessionManager,
+                CurrentSessionChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx_c.send(SmtcSignal::SessionsChanged);
+                Ok(())
+            }))
+            .ok();
+
+        Some(Self {
+            mgr,
+            sessions_token,
+            current_token,
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for BoundManager {
+    fn drop(&mut self) {
+        if let Some(tok) = self.sessions_token.take() {
+            let _ = self.mgr.RemoveSessionsChanged(tok);
+        }
+        if let Some(tok) = self.current_token.take() {
+            let _ = self.mgr.RemoveCurrentSessionChanged(tok);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct CachedTrackProps {
+    title: String,
+    artist: String,
+    album: String,
+    track_key: String,
+    cover_data_url: Option<String>,
+    cover_retries: u8,
+    next_cover_retry_at: Option<Instant>,
+    track_changed_at: Option<Instant>,
+    track_changed_wall_ms: u64,
+}
+
+#[cfg(windows)]
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn refresh_media_props(bound: &BoundSession, props_cache: &mut CachedTrackProps) {
+    let props_opt = bound
+        .session
         .TryGetMediaPropertiesAsync()
         .ok()
         .and_then(|op| op.get().ok());
@@ -313,88 +570,316 @@ fn read_media_info_with_cover_cache(
         (String::new(), String::new(), String::new())
     };
 
-    // 仅在切歌或封面缺失时读取一次 Thumbnail，避免每秒重复解码图片
-    let track_key = format!("{source_app}|{title}|{artist}|{album}");
-    if track_key != *cached_track_key || (cached_cover.is_none() && !title.is_empty()) {
-        *cached_track_key = track_key;
-        *cached_cover = props_opt.as_ref().and_then(read_thumbnail_data_url);
+    let track_key = format!("{}|{title}|{artist}|{album}", bound.source_app);
+    let track_changed = track_key != props_cache.track_key;
+    if track_changed {
+        props_cache.track_key = track_key;
+        props_cache.cover_data_url = props_opt.as_ref().and_then(read_thumbnail_data_url);
+        props_cache.cover_retries = 0;
+        props_cache.track_changed_at = Some(Instant::now());
+        props_cache.track_changed_wall_ms = current_unix_ms();
+        props_cache.next_cover_retry_at = if props_cache.cover_data_url.is_none() && !title.is_empty()
+        {
+            Some(Instant::now() + Duration::from_millis(900))
+        } else {
+            None
+        };
+    } else if props_cache.cover_data_url.is_none()
+        && !title.is_empty()
+        && props_cache.cover_retries < MAX_COVER_RETRIES
+    {
+        props_cache.cover_data_url = props_opt.as_ref().and_then(read_thumbnail_data_url);
+        props_cache.cover_retries += 1;
+        props_cache.next_cover_retry_at = if props_cache.cover_data_url.is_none()
+            && props_cache.cover_retries < MAX_COVER_RETRIES
+        {
+            Some(Instant::now() + Duration::from_millis(1800))
+        } else {
+            None
+        };
+    } else {
+        props_cache.next_cover_retry_at = None;
     }
 
-    MediaInfoPayload {
-        title,
-        artist,
-        album,
-        source_app,
-        is_playing,
-        has_session: true,
-        position_ms,
-        duration_ms,
-        anchor_wall_ms,
-        cover_data_url: cached_cover.clone(),
-    }
-}
-
-#[cfg(not(windows))]
-fn read_media_info_with_cover_cache(
-    _cached_track_key: &mut String,
-    _cached_cover: &mut Option<String>,
-) -> MediaInfoPayload {
-    MediaInfoPayload::default()
+    props_cache.title = title;
+    props_cache.artist = artist;
+    props_cache.album = album;
 }
 
 #[cfg(windows)]
-pub fn control_media_transport(action: &str) -> bool {
-    let cmd = action.to_string();
-    std::thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Some(session) = select_best_smtc_session() else {
-            return false;
-        };
-        let res = match cmd.as_str() {
-            "play_pause" => session.TryTogglePlayPauseAsync().and_then(|op| op.get()),
-            "next" => session.TrySkipNextAsync().and_then(|op| op.get()),
-            "prev" => session.TrySkipPreviousAsync().and_then(|op| op.get()),
-            _ => return false,
-        };
-        res.unwrap_or(false)
-    })
-    .join()
-    .unwrap_or(false)
+fn emit_media_snapshot(
+    app: &AppHandle,
+    state: &Arc<MusicState>,
+    last_full: &mut MediaInfoPayload,
+    next_full: MediaInfoPayload,
+) {
+    state
+        .media_playing
+        .store(next_full.is_playing, Ordering::Relaxed);
+
+    if next_full == *last_full {
+        return;
+    }
+
+    let cover_same = next_full.cover_data_url == last_full.cover_data_url;
+
+    if let Ok(mut guard) = state.current_media.lock() {
+        *guard = next_full.clone();
+    }
+
+    let wire_payload = if cover_same && next_full.cover_data_url.is_some() {
+        MediaInfoPayload {
+            cover_data_url: None,
+            cover_unchanged: true,
+            ..next_full.clone()
+        }
+    } else {
+        MediaInfoPayload {
+            cover_unchanged: false,
+            ..next_full.clone()
+        }
+    };
+
+    let _ = app.emit("media-info", &wire_payload);
+    *last_full = next_full;
 }
 
-#[cfg(not(windows))]
-pub fn control_media_transport(_action: &str) -> bool {
-    false
-}
+#[cfg(windows)]
+fn run_smtc_event_loop(
+    app: AppHandle,
+    state: Arc<MusicState>,
+    tx: Sender<SmtcSignal>,
+    rx: Receiver<SmtcSignal>,
+) {
+    let _com = ComGuard::init_mta();
 
-/// 启动 Windows SMTC 正在播放媒体状态监听线程（优先锁定 Apple Music，带封面缓存）
-pub fn spawn_media_poller(app: AppHandle, state: Arc<MusicState>) {
-    std::thread::Builder::new()
-        .name("key-combo-smtc".into())
-        .spawn(move || {
-            #[cfg(windows)]
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
+    let mut bound_mgr: Option<BoundManager> = None;
+    let mut bound_session: Option<BoundSession> = None;
+    let mut props_cache = CachedTrackProps::default();
+    let mut last_emitted = MediaInfoPayload::default();
 
-            let mut last = MediaInfoPayload::default();
-            let mut cached_track_key = String::new();
-            let mut cached_cover: Option<String> = None;
+    let mut sessions_dirty = true;
+    let mut props_dirty = true;
+    let mut state_dirty = true;
 
-            loop {
-                let next = read_media_info_with_cover_cache(&mut cached_track_key, &mut cached_cover);
-                state.media_playing.store(next.is_playing, Ordering::Relaxed);
-                if next != last {
-                    if let Ok(mut guard) = state.current_media.lock() {
-                        *guard = next.clone();
+    loop {
+        // 1. 仅在未初始化或 RPC 断开时获取一次 SessionManager，严禁在循环内重复 RequestAsync()
+        if bound_mgr.is_none() {
+            bound_mgr = BoundManager::acquire(&tx);
+            if bound_mgr.is_none() {
+                match rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(SmtcSignal::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Ok(SmtcSignal::Control { reply, .. }) => {
+                        let _ = reply.send(false);
                     }
-                    let _ = app.emit("media-info", &next);
-                    last = next;
+                    _ => {}
                 }
-                std::thread::sleep(Duration::from_millis(850));
+                continue;
             }
-        })
-        .ok();
+            sessions_dirty = true;
+        }
+
+        // 2. 会话列表变化时重选最佳会话（保持绑定同一会话避免重复订阅）
+        if sessions_dirty {
+            sessions_dirty = false;
+            if let Some(ref mgr_wrap) = bound_mgr {
+                match pick_best_session_from_mgr(&mgr_wrap.mgr) {
+                    Ok(Some(candidate)) => {
+                        let cand_app_id = candidate
+                            .SourceAppUserModelId()
+                            .map(|s| s.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        let same = bound_session.as_ref().map(|b| {
+                            if b.session == candidate {
+                                true
+                            } else {
+                                !cand_app_id.is_empty()
+                                    && b.app_id_lower == cand_app_id
+                                    && b.session.GetPlaybackInfo().is_ok()
+                            }
+                        }).unwrap_or(false);
+                        if !same {
+                            // 先释放旧会话事件订阅，再绑定新会话
+                            drop(bound_session.take());
+                            props_cache = CachedTrackProps::default();
+                            bound_session = Some(BoundSession::bind(candidate, &tx));
+                            props_dirty = true;
+                            state_dirty = true;
+                        }
+                    }
+                    Ok(None) => {
+                        if bound_session.is_some() {
+                            bound_session = None;
+                            props_cache = CachedTrackProps::default();
+                        }
+                        emit_media_snapshot(&app, &state, &mut last_emitted, MediaInfoPayload::default());
+                        props_dirty = false;
+                        state_dirty = false;
+                    }
+                    Err(_) => {
+                        // NPSMSvc 重启等极罕见 RPC 失效时，安全释放并在下轮重建
+                        bound_session = None;
+                        bound_mgr = None;
+                        props_cache = CachedTrackProps::default();
+                        emit_media_snapshot(&app, &state, &mut last_emitted, MediaInfoPayload::default());
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 3. 仅在切歌/绑定/MediaPropertiesChanged/有限封面重试时调用 TryGetMediaPropertiesAsync()
+        if let Some(ref bs) = bound_session {
+            if !props_dirty {
+                if let Some(retry_at) = props_cache.next_cover_retry_at {
+                    if Instant::now() >= retry_at {
+                        props_dirty = true;
+                    }
+                }
+            }
+
+            if props_dirty {
+                props_dirty = false;
+                refresh_media_props(bs, &mut props_cache);
+                state_dirty = true;
+            }
+
+            if state_dirty {
+                state_dirty = false;
+                let is_playing = read_is_playing(&bs.session);
+                let (mut position_ms, duration_ms, mut anchor_wall_ms) = read_timeline(&bs.session);
+
+                // 切歌防跳帧护栏：切歌后 750ms 内若 SMTC 时间轴尚未刷新（仍携带上一首歌的旧进度 > 12s），暂归零防止闪现尾句
+                if let Some(changed_at) = props_cache.track_changed_at {
+                    if changed_at.elapsed() < Duration::from_millis(750)
+                        && position_ms > 12_000
+                        && anchor_wall_ms.saturating_add(1500) < props_cache.track_changed_wall_ms
+                    {
+                        position_ms = 0;
+                        anchor_wall_ms = current_unix_ms();
+                    }
+                }
+
+                let next = MediaInfoPayload {
+                    title: props_cache.title.clone(),
+                    artist: props_cache.artist.clone(),
+                    album: props_cache.album.clone(),
+                    source_app: bs.source_app.clone(),
+                    is_playing,
+                    has_session: true,
+                    position_ms,
+                    duration_ms,
+                    anchor_wall_ms,
+                    cover_data_url: props_cache.cover_data_url.clone(),
+                    cover_unchanged: false,
+                };
+                emit_media_snapshot(&app, &state, &mut last_emitted, next);
+            }
+        }
+
+        // 4. 完全事件阻塞等待：平时 0% CPU 休眠；仅在封面延迟补拉或 8 秒低频健康检查时唤醒
+        let wait_dur = if let Some(retry_at) = props_cache.next_cover_retry_at {
+            retry_at
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(80))
+        } else {
+            Duration::from_secs(8)
+        };
+
+        let first_signal = match rx.recv_timeout(wait_dur) {
+            Ok(sig) => Some(sig),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // 低频健康检查：仅做本地轻量会话权重/播放状态校验，绝不重复 RequestAsync 或 TryGetMediaPropertiesAsync
+                sessions_dirty = true;
+                if bound_session.is_some() {
+                    state_dirty = true;
+                }
+                None
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+
+        let mut handle_signal = |sig: SmtcSignal| -> bool {
+            match sig {
+                SmtcSignal::Shutdown => return true,
+                SmtcSignal::SessionsChanged => {
+                    sessions_dirty = true;
+                }
+                SmtcSignal::MediaPropertiesChanged => {
+                    props_dirty = true;
+                    state_dirty = true;
+                }
+                SmtcSignal::PlaybackOrTimelineChanged => {
+                    // 部分播放器切歌/切源时先触发 PlaybackInfoChanged，顺带标记状态刷新
+                    state_dirty = true;
+                }
+                SmtcSignal::Control { action, reply } => {
+                    let ok = if let Some(ref bs) = bound_session {
+                        let res = match action {
+                            "play_pause" => bs
+                                .session
+                                .TryTogglePlayPauseAsync()
+                                .and_then(|op| op.get()),
+                            "next" => bs.session.TrySkipNextAsync().and_then(|op| op.get()),
+                            "prev" => bs.session.TrySkipPreviousAsync().and_then(|op| op.get()),
+                            _ => Ok(false),
+                        };
+                        res.unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    let _ = reply.send(ok);
+                    state_dirty = true;
+                }
+            }
+            false
+        };
+
+        if let Some(sig) = first_signal {
+            if handle_signal(sig) {
+                break;
+            }
+            // 短暂合并 45ms 内的切歌事件风暴（Apple Music 切一首歌会连发 3~5 次回调）
+            let coalesce_until = Instant::now() + Duration::from_millis(45);
+            loop {
+                let rem = coalesce_until.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(rem) {
+                    Ok(more) => {
+                        if handle_signal(more) {
+                            return;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        }
+    }
+}
+
+/// 启动事件驱动 Windows SMTC 媒体监听线程（单实例 SessionManager + 自动反注册事件，彻底杜绝 WinRT 线程与句柄泄漏）
+pub fn spawn_media_poller(app: AppHandle, state: Arc<MusicState>) {
+    let (tx, rx) = mpsc::channel::<SmtcSignal>();
+    if let Ok(mut guard) = state.smtc_tx.lock() {
+        *guard = Some(tx.clone());
+    }
+
+    #[cfg(windows)]
+    {
+        std::thread::Builder::new()
+            .name("key-combo-smtc".into())
+            .spawn(move || {
+                run_smtc_event_loop(app, state, tx, rx);
+            })
+            .ok();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state, tx, rx);
+    }
 }
 
 /// 20 段对数中心频率表（65 Hz 低频鼓点 -> 10.5 kHz 空气泛音）
@@ -403,29 +888,48 @@ const BAND_FREQS: [f32; BAND_COUNT] = [
     2820.0, 3650.0, 4700.0, 6000.0, 7500.0, 9000.0, 10500.0,
 ];
 
-/// 对 512 采样 Hann 窗帧用 Goertzel 算法提取 20 段对数频谱（零外部 FFT 依赖，CPU 占用极低）
-fn compute_log_spectrum(
-    samples: &[f32; FFT_WINDOW],
-    sample_rate: f32,
-    hann: &[f32; FFT_WINDOW],
-) -> [f32; BAND_COUNT] {
-    let mut out = [0.0f32; BAND_COUNT];
-    let n = FFT_WINDOW as f32;
+#[cfg(windows)]
+fn precompute_goertzel_coeffs(sample_rate: f32) -> ([f32; BAND_COUNT], [f32; BAND_COUNT]) {
+    let mut coeffs = [0.0f32; BAND_COUNT];
+    let mut tilts = [0.0f32; BAND_COUNT];
     for (b, &freq) in BAND_FREQS.iter().enumerate() {
         let clamped_freq = freq.min(sample_rate * 0.45);
         let omega = 2.0 * std::f32::consts::PI * clamped_freq / sample_rate;
-        let coeff = 2.0 * omega.cos();
+        coeffs[b] = 2.0 * omega.cos();
+        tilts[b] = 0.85 + (b as f32 / (BAND_COUNT as f32 - 1.0)) * 1.45;
+    }
+    (coeffs, tilts)
+}
+
+/// 对 512 采样 Hann 窗帧用预计算 Goertzel 系数提取 20 段对数频谱（零重复 cos 计算）
+#[cfg(windows)]
+fn compute_log_spectrum(
+    samples: &[f32; FFT_WINDOW],
+    hann: &[f32; FFT_WINDOW],
+    coeffs: &[f32; BAND_COUNT],
+    tilts: &[f32; BAND_COUNT],
+) -> [f32; BAND_COUNT] {
+    let mut out = [0.0f32; BAND_COUNT];
+    let inv_norm = 1.0 / (FFT_WINDOW as f32 * 0.25);
+
+    // 预先乘好窗函数，避免 20 个频段重复乘 hann[i]
+    let mut windowed = [0.0f32; FFT_WINDOW];
+    for i in 0..FFT_WINDOW {
+        windowed[i] = samples[i] * hann[i];
+    }
+
+    for b in 0..BAND_COUNT {
+        let coeff = coeffs[b];
         let mut s_prev = 0.0f32;
         let mut s_prev2 = 0.0f32;
-        for i in 0..FFT_WINDOW {
-            let s = samples[i] * hann[i] + coeff * s_prev - s_prev2;
+        for &w in &windowed {
+            let s = w + coeff * s_prev - s_prev2;
             s_prev2 = s_prev;
             s_prev = s;
         }
         let power = (s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2).max(0.0);
-        let mag = power.sqrt() / (n * 0.25);
-        let tilt = 0.85 + (b as f32 / (BAND_COUNT as f32 - 1.0)) * 1.45;
-        out[b] = (mag * tilt).powf(0.68);
+        let mag = power.sqrt() * inv_norm;
+        out[b] = (mag * tilts[b]).powf(0.68);
     }
     out
 }
@@ -434,6 +938,7 @@ fn compute_log_spectrum(
 fn run_wasapi_loopback_session(
     app: &AppHandle,
     media_playing: &Arc<AtomicBool>,
+    hud_visible: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -481,6 +986,7 @@ fn run_wasapi_loopback_session(
             let phase = (2.0 * std::f32::consts::PI * i as f32) / (FFT_WINDOW as f32 - 1.0);
             *slot = 0.5 * (1.0 - phase.cos());
         }
+        let (coeffs, tilts) = precompute_goertzel_coeffs(sample_rate);
 
         let mut ring = [0.0f32; FFT_WINDOW];
         let mut ring_pos = 0usize;
@@ -491,7 +997,28 @@ fn run_wasapi_loopback_session(
         let mut was_streaming = false;
 
         loop {
-            std::thread::sleep(Duration::from_millis(30));
+            // 窗口隐藏到托盘或全屏游戏时，彻底停止并释放 WASAPI 捕获会话，实现 0% 音频线程占用
+            if !hud_visible.load(Ordering::Relaxed) {
+                if was_streaming {
+                    let _ = app.emit(
+                        "audio-spectrum",
+                        AudioSpectrumPayload {
+                            bands: vec![0; BAND_COUNT],
+                            active: false,
+                        },
+                    );
+                }
+                let _ = audio_client.Stop();
+                return Ok(());
+            }
+
+            // 静默且未放歌时自动降频至 120ms 轮询，减少 CPU 唤醒；有声时恢复 30ms 流畅度
+            let poll_ms = if !was_streaming && !media_playing.load(Ordering::Relaxed) && silent_streak >= 24 {
+                120
+            } else {
+                30
+            };
+            std::thread::sleep(Duration::from_millis(poll_ms));
 
             let mut frame_rms_acc = 0.0f32;
             let mut frame_samples = 0u32;
@@ -596,7 +1123,7 @@ fn run_wasapi_loopback_session(
             linear[..first_len].copy_from_slice(&ring[ring_pos..]);
             linear[first_len..].copy_from_slice(&ring[..ring_pos]);
 
-            let raw = compute_log_spectrum(&linear, sample_rate, &hann);
+            let raw = compute_log_spectrum(&linear, &hann, &coeffs, &tilts);
             let frame_peak = raw.iter().copied().fold(0.001f32, f32::max);
             auto_gain = (auto_gain * 0.96 + frame_peak.max(0.08) * 0.04).clamp(0.08, 0.95);
 
@@ -624,18 +1151,31 @@ fn run_wasapi_loopback_session(
     }
 }
 
-/// 启动 WASAPI Loopback 实时频谱守护线程（支持拔插耳机/切换默认音频设备自动重连）
+/// 启动 WASAPI Loopback 实时频谱守护线程（支持拔插耳机自动重连 + 隐藏/全屏时自动休眠释放句柄）
 pub fn spawn_wasapi_spectrum(app: AppHandle, state: Arc<MusicState>) {
     #[cfg(windows)]
     {
         let media_playing = Arc::clone(&state.media_playing);
+        let hud_visible = Arc::clone(&state.hud_visible);
         std::thread::Builder::new()
             .name("key-combo-wasapi".into())
-            .spawn(move || unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            .spawn(move || {
+                let _com = ComGuard::init_mta();
                 loop {
-                    let _ = run_wasapi_loopback_session(&app, &media_playing);
-                    std::thread::sleep(Duration::from_secs(2));
+                    if !hud_visible.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                    match run_wasapi_loopback_session(&app, &media_playing, &hud_visible) {
+                        Ok(()) => {
+                            // 因隐藏主动退出时短睡后检查可见性
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                        Err(_) => {
+                            // 音频设备切换/拔插耳机时退避 2 秒重连
+                            std::thread::sleep(Duration::from_secs(2));
+                        }
+                    }
                 }
             })
             .ok();

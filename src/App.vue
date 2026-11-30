@@ -22,24 +22,30 @@ import {
   type SoundMode,
 } from "./audio/synthEngine";
 import PulseScope, { type VizMode } from "./components/PulseScope.vue";
-import LyricLineView from "./components/LyricLineView.vue";
+import LyricStage from "./components/LyricStage.vue";
 import StatsPanel, { type MediaInfo } from "./components/StatsPanel.vue";
 import { extractAlbumAccent, type AlbumAccent } from "./utils/albumPalette";
 import {
-  fetchSyncedLyrics,
+  fetchLyricCandidates,
+  getTrackLyricChoice,
   getTrackLyricOffset,
+  isDedicatedMusicSource,
   resolveLyricSnapshot,
+  setTrackLyricChoice,
   setTrackLyricOffset,
-  type LyricLine,
+  type LyricCandidate,
+  type LyricLookupStatus,
+  type LyricMotionStyle,
   type LyricSnapshot,
 } from "./utils/lyricsClient";
 import {
-  buildWeekSummaries,
+  buildPastSixDaysSummaries,
   createEmptyRecord,
   dateKeyForOffset,
   formatFlowDuration,
   formatShortCount,
   loadDailyRecord,
+  mergeWeekSummaries,
   recordKeystroke,
   recordTrackKeystroke,
   recordTrackSecond,
@@ -98,12 +104,24 @@ const AMBIENCE_LABELS: Record<AmbienceMode, string> = {
   lofi: "Lo-Fi 72BPM",
 };
 
+const LYRIC_STYLE_ORDER: LyricMotionStyle[] = ["karaoke", "spring", "kinetic", "hardware"];
+const LYRIC_STYLE_META: Record<LyricMotionStyle, { short: string; full: string }> = {
+  karaoke: { short: "扫光", full: "流体扫光" },
+  spring: { short: "滚轮", full: "弹簧滚轮" },
+  kinetic: { short: "波浪", full: "逐字波浪" },
+  hardware: { short: "翻牌", full: "机械翻牌" },
+};
+
 function isSoundMode(val: string | null): val is SoundMode {
   return val !== null && (SOUND_ORDER as string[]).includes(val);
 }
 
 function isVizMode(val: string | null): val is VizMode {
   return val === "bars" || val === "mirror" || val === "wave";
+}
+
+function isLyricMotionStyle(val: string | null): val is LyricMotionStyle {
+  return val !== null && (LYRIC_STYLE_ORDER as string[]).includes(val);
 }
 
 function loadPreferences() {
@@ -118,6 +136,7 @@ function loadPreferences() {
   let savedAmbVol = 0.35;
   let savedAntiClash = true;
   let savedShowLyrics = true;
+  let savedLyricStyle: LyricMotionStyle = "karaoke";
   let savedDynamicColor = true;
   let savedVizMode: VizMode = "bars";
   let savedTapeMins = 25;
@@ -139,6 +158,8 @@ function loadPreferences() {
     if (Number.isFinite(av) && av >= 0.05 && av <= 1) savedAmbVol = av;
     if (localStorage.getItem("keycombo:antiClash") === "0") savedAntiClash = false;
     if (localStorage.getItem("keycombo:showLyrics") === "0") savedShowLyrics = false;
+    const ls = localStorage.getItem("keycombo:lyricStyle");
+    if (isLyricMotionStyle(ls)) savedLyricStyle = ls;
     if (localStorage.getItem("keycombo:dynamicColor") === "0") savedDynamicColor = false;
     const vm = localStorage.getItem("keycombo:vizMode");
     if (isVizMode(vm)) savedVizMode = vm;
@@ -160,6 +181,7 @@ function loadPreferences() {
     ambienceVol: savedAmbVol,
     antiClash: savedAntiClash,
     showLyrics: savedShowLyrics,
+    lyricStyle: savedLyricStyle,
     dynamicColor: savedDynamicColor,
     vizMode: savedVizMode,
     tapeMins: savedTapeMins,
@@ -169,7 +191,8 @@ function loadPreferences() {
 const initial = loadPreferences();
 const theme = ref<ChassisTheme>(initial.theme);
 const todayRecord = ref<DailyRecord>(initial.rec);
-const weekStats = ref<DaySummary[]>(buildWeekSummaries(initial.rec));
+let pastSixDays: DaySummary[] = buildPastSixDaysSummaries();
+const weekStats = ref<DaySummary[]>(mergeWeekSummaries(pastSixDays, initial.rec));
 let currentDayKey = initial.todayKey;
 let celebratedGoalMins = initial.goalDoneMins;
 
@@ -198,18 +221,31 @@ const mediaInfo = ref<MediaInfo>({
 });
 const mediaDisplayPos = ref(0);
 const albumAccent = ref<AlbumAccent | null>(null);
-const lyricLines = ref<LyricLine[]>([]);
+const lyricCandidates = ref<LyricCandidate[]>([]);
+const lyricCandidateIdx = ref(0);
+const lyricStatus = ref<"idle" | "loading" | LyricLookupStatus>("idle");
 const lyricOffsetSecs = ref(0);
+const activeLyricCandidate = computed<LyricCandidate | null>(
+  () => lyricCandidates.value[lyricCandidateIdx.value] ?? null
+);
+const lyricLines = computed(() => activeLyricCandidate.value?.lines ?? []);
 const spectrumActive = ref(false);
 const ambienceMode = ref<AmbienceMode>("off");
 const ambienceVolume = ref(initial.ambienceVol);
 const smartAntiClash = ref(initial.antiClash);
 const showLyrics = ref(initial.showLyrics);
+const lyricStyle = ref<LyricMotionStyle>(initial.lyricStyle);
+const lyricMilestoneFlash = ref(false);
 const dynamicColor = ref(initial.dynamicColor);
 const vizMode = ref<VizMode>(initial.vizMode);
 const focusTapeMins = ref<number>(initial.tapeMins);
 const focusTapeRunning = ref(false);
 const focusTapeRemaining = ref<number>(initial.tapeMins * 60);
+const chassisRef = ref<HTMLElement | null>(null);
+
+let smoothBeatEnergy = 0;
+let smoothVocalEnergy = 0;
+let lyricMilestoneTimer: number | null = null;
 
 let lastReportedMediaKey = "";
 let lastCoverKey = "";
@@ -250,16 +286,32 @@ let soundToastTimer: number | null = null;
 let volTimer: number | null = null;
 let snapTimer: number | null = null;
 let resizeSyncTimer: number | null = null;
+let persistTimer: number | null = null;
+let persistDirty = false;
 let lastSyncedKey = "";
 const unlisteners: UnlistenFn[] = [];
 
 const isLight = computed(() => theme.value === "field");
 
-// 封面动态主色（开启封面取色且存在有效专辑色时平滑驱动整个仪表台）
+// 封面动态主色与双色弥散氛围光（开启封面取色且存在有效专辑色时平滑驱动整个仪表台）
 const dynamicHex = computed<string | null>(() => {
   if (!dynamicColor.value || !albumAccent.value) return null;
   if (!mediaInfo.value.isPlaying && !spectrumActive.value) return null;
   return isLight.value ? albumAccent.value.lightHex : albumAccent.value.darkHex;
+});
+
+const ambientAuraColors = computed<{ primary: string; secondary: string } | null>(() => {
+  if (!dynamicColor.value || !albumAccent.value) return null;
+  if (!mediaInfo.value.isPlaying && !spectrumActive.value) return null;
+  return isLight.value
+    ? {
+        primary: albumAccent.value.lightHex,
+        secondary: albumAccent.value.lightSecondaryHex,
+      }
+    : {
+        primary: albumAccent.value.darkHex,
+        secondary: albumAccent.value.darkSecondaryHex,
+      };
 });
 
 const panelAccent = computed(() => {
@@ -313,11 +365,19 @@ const nowPlayingLine = computed(() => {
 
 const EMPTY_LYRIC_SNAP: LyricSnapshot = {
   index: -1,
+  prev: "",
   current: "",
   subText: "",
   next: "",
+  lineStart: 0,
   lineDuration: 4,
+  singDuration: 3.2,
+  elapsedInLine: 0,
+  lineProgress: 0,
+  interludeProgress: 0,
+  interludeRemaining: 0,
   isInterlude: false,
+  hasWordSync: false,
 };
 
 const lyricSnap = computed<LyricSnapshot>(() => {
@@ -383,28 +443,73 @@ function computeLiveMediaPosSecs(info: MediaInfo): number {
   return durSecs > 0 ? Math.min(durSecs, pos) : pos;
 }
 
-function triggerLyricsLookup(info: MediaInfo) {
+function triggerLyricsLookup(info: MediaInfo, forceRefresh = false) {
   if (lyricsAbort) {
     lyricsAbort.abort();
     lyricsAbort = null;
   }
-  lyricLines.value = [];
+  lyricCandidates.value = [];
+  lyricCandidateIdx.value = 0;
   lyricOffsetSecs.value = getTrackLyricOffset(info.title, info.artist);
-  if (!showLyrics.value || !info.title.trim()) return;
 
+  // 隐私保护：仅对专业桌面音乐播放器自动联网查词，防止浏览器私密标签页/会议/视频标题发往公网
+  if (!showLyrics.value || !info.title.trim() || !isDedicatedMusicSource(info.sourceApp)) {
+    lyricStatus.value = "idle";
+    return;
+  }
+
+  lyricStatus.value = "loading";
   const ctrl = new AbortController();
   lyricsAbort = ctrl;
-  void fetchSyncedLyrics(
+  void fetchLyricCandidates(
     info.title,
     info.artist,
     info.album,
     Math.round(info.durationMs / 1000),
-    ctrl.signal
-  ).then((lines) => {
-    if (!ctrl.signal.aborted) {
-      lyricLines.value = lines;
+    ctrl.signal,
+    forceRefresh
+  ).then((res) => {
+    if (ctrl.signal.aborted) return;
+    lyricStatus.value = res.status;
+    lyricCandidates.value = res.candidates;
+    if (res.candidates.length > 0) {
+      const savedId = getTrackLyricChoice(info.title, info.artist);
+      const savedIdx = savedId ? res.candidates.findIndex((c) => c.id === savedId) : -1;
+      lyricCandidateIdx.value = savedIdx >= 0 ? savedIdx : 0;
     }
   });
+}
+
+function cycleLyricCandidate() {
+  const count = lyricCandidates.value.length;
+  if (count <= 1) return;
+  const nextIdx = (lyricCandidateIdx.value + 1) % count;
+  lyricCandidateIdx.value = nextIdx;
+  const cand = lyricCandidates.value[nextIdx];
+  if (cand) {
+    setTrackLyricChoice(mediaInfo.value.title, mediaInfo.value.artist, cand.id);
+    flashSoundToast(`词源 ${nextIdx + 1}/${count} · ${cand.label}`);
+  }
+}
+
+function refreshLyrics() {
+  if (!mediaInfo.value.title.trim()) return;
+  triggerLyricsLookup(mediaInfo.value, true);
+  flashSoundToast("正在重新检索歌词…");
+}
+
+function syncLyricTicker() {
+  const shouldTick = mediaInfo.value.isPlaying && mediaInfo.value.hasSession;
+  if (shouldTick && lyricTickerId === null) {
+    lyricTickerId = window.setInterval(() => {
+      if (mediaInfo.value.isPlaying && mediaInfo.value.hasSession) {
+        mediaDisplayPos.value = computeLiveMediaPosSecs(mediaInfo.value);
+      }
+    }, 100);
+  } else if (!shouldTick && lyricTickerId !== null) {
+    window.clearInterval(lyricTickerId);
+    lyricTickerId = null;
+  }
 }
 
 function nudgeLyricOffset(delta: number) {
@@ -414,8 +519,12 @@ function nudgeLyricOffset(delta: number) {
   flashSoundToast(`歌词偏移 ${next > 0 ? "+" : ""}${next.toFixed(1)}s`);
 }
 
-function applyMediaUpdate(next: MediaInfo) {
+function applyMediaUpdate(incoming: MediaInfo) {
   const prev = mediaInfo.value;
+  // 后端在封面未变化时省略重复 Base64 传输，此处无缝复用本地已缓存封面
+  const next: MediaInfo = incoming.coverUnchanged
+    ? { ...incoming, coverDataUrl: prev.coverDataUrl }
+    : incoming;
   mediaInfo.value = next;
 
   const trackKey = `${next.title}||${next.artist}`;
@@ -428,6 +537,7 @@ function applyMediaUpdate(next: MediaInfo) {
   }
 
   mediaDisplayPos.value = computeLiveMediaPosSecs(next);
+  syncLyricTicker();
 
   if (trackKey !== lastReportedMediaKey) {
     lastReportedMediaKey = trackKey;
@@ -491,17 +601,39 @@ function onWindowResize() {
 function ensureTodayBucket() {
   const latestKey = dateKeyForOffset(0).key;
   if (latestKey !== currentDayKey) {
+    flushPersistToday();
     currentDayKey = latestKey;
     todayRecord.value = loadDailyRecord(latestKey);
-    weekStats.value = buildWeekSummaries(todayRecord.value);
+    pastSixDays = buildPastSixDaysSummaries();
+    weekStats.value = mergeWeekSummaries(pastSixDays, todayRecord.value);
     celebratedGoalMins = 0;
   }
 }
 
-function persistToday() {
+function flushPersistToday() {
+  if (persistTimer !== null) {
+    window.clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  if (!persistDirty) return;
+  persistDirty = false;
   saveDailyRecord(currentDayKey, todayRecord.value);
+}
+
+/** 2.5s 防抖落盘 + O(1) 刷新当日 7 日摘要，彻底消除每次敲键同步序列化与重复读取 6 天磁盘数据 */
+function persistToday() {
+  persistDirty = true;
   if (showStats.value) {
-    weekStats.value = buildWeekSummaries(todayRecord.value);
+    weekStats.value = mergeWeekSummaries(pastSixDays, todayRecord.value);
+  }
+  if (persistTimer === null) {
+    persistTimer = window.setTimeout(() => {
+      persistTimer = null;
+      if (persistDirty) {
+        persistDirty = false;
+        saveDailyRecord(currentDayKey, todayRecord.value);
+      }
+    }, 2500);
   }
 }
 
@@ -515,6 +647,7 @@ function persistPrefs() {
     localStorage.setItem("keycombo:ambienceVol", String(ambienceVolume.value));
     localStorage.setItem("keycombo:antiClash", smartAntiClash.value ? "1" : "0");
     localStorage.setItem("keycombo:showLyrics", showLyrics.value ? "1" : "0");
+    localStorage.setItem("keycombo:lyricStyle", lyricStyle.value);
     localStorage.setItem("keycombo:dynamicColor", dynamicColor.value ? "1" : "0");
     localStorage.setItem("keycombo:vizMode", vizMode.value);
     localStorage.setItem("keycombo:tapeMins", String(focusTapeMins.value));
@@ -579,12 +712,17 @@ async function toggleStatsDrawer() {
   if (showStats.value) {
     isIdleDimmed.value = false;
     ensureTodayBucket();
-    weekStats.value = buildWeekSummaries(todayRecord.value);
+    weekStats.value = mergeWeekSummaries(pastSixDays, todayRecord.value);
   }
   await syncHudWindowSize(true);
 }
 
 function resetTodayData() {
+  if (persistTimer !== null) {
+    window.clearTimeout(persistTimer);
+    persistTimer = null;
+  }
+  persistDirty = false;
   combo.value = 0;
   kpm.value = 0;
   sessionFlowSecs.value = 0;
@@ -598,7 +736,7 @@ function resetTodayData() {
   } catch {
     // ignore
   }
-  weekStats.value = buildWeekSummaries(todayRecord.value);
+  weekStats.value = mergeWeekSummaries(pastSixDays, todayRecord.value);
 }
 
 function updateTheme(next: ChassisTheme) {
@@ -655,6 +793,18 @@ function updateShowLyrics(next: boolean) {
   if (next && mediaInfo.value.title) {
     triggerLyricsLookup(mediaInfo.value);
   }
+}
+
+function updateLyricStyle(next: LyricMotionStyle) {
+  lyricStyle.value = next;
+  persistPrefs();
+  flashSoundToast(`歌词动效 · ${LYRIC_STYLE_META[next].full}`);
+}
+
+function cycleLyricStyle() {
+  const next =
+    LYRIC_STYLE_ORDER[(LYRIC_STYLE_ORDER.indexOf(lyricStyle.value) + 1) % LYRIC_STYLE_ORDER.length];
+  updateLyricStyle(next);
 }
 
 function updateDynamicColor(next: boolean) {
@@ -829,6 +979,16 @@ function onKeyPulse(kind: KeyKind, category: AppCategory) {
   const isMilestone = combo.value > 0 && combo.value % 50 === 0;
   if (isMilestone) {
     showOledBanner(`连击达成 · ×${combo.value}`, 1500);
+    if (hasLiveLyricsView.value) {
+      lyricMilestoneFlash.value = false;
+      if (lyricMilestoneTimer !== null) window.clearTimeout(lyricMilestoneTimer);
+      requestAnimationFrame(() => {
+        lyricMilestoneFlash.value = true;
+        lyricMilestoneTimer = window.setTimeout(() => {
+          lyricMilestoneFlash.value = false;
+        }, 600);
+      });
+    }
   }
 
   bump.value = true;
@@ -842,9 +1002,16 @@ function onKeyPulse(kind: KeyKind, category: AppCategory) {
   if (effectiveSound === "synth" && kind === "enter") {
     currentChord.value = audioEngine.getCurrentChordName();
   }
+  ensureTickFrame();
+}
+
+function ensureTickFrame() {
+  if (rafId !== 0) return;
+  rafId = requestAnimationFrame(tickFrame);
 }
 
 function tickFrame() {
+  rafId = 0;
   const now = performance.now();
   if (combo.value > 0 && lastHitAt > 0) {
     const elapsed = now - lastHitAt;
@@ -861,7 +1028,10 @@ function tickFrame() {
     }
     kpm.value = Math.round((recentTimestamps.length * 60000) / KPM_WINDOW_MS);
   }
-  rafId = requestAnimationFrame(tickFrame);
+  // 仅在存在活跃连击或 KPM 衰减时继续运行 RAF，静止后 0% CPU 休眠
+  if (combo.value > 0 || kpm.value > 0) {
+    rafId = requestAnimationFrame(tickFrame);
+  }
 }
 
 function cycleSoundMode() {
@@ -938,19 +1108,15 @@ function onMouseLeaveRoot() {
 }
 
 onMounted(async () => {
-  rafId = requestAnimationFrame(tickFrame);
   window.addEventListener("keydown", onLocalKeydown);
   window.addEventListener("resize", onWindowResize);
+  window.addEventListener("beforeunload", flushPersistToday);
   startOnboardingIfNeeded();
 
   await syncHudWindowSize(true);
 
-  // 100ms 基于 SMTC LastUpdatedTime 精确还原实时播放进度，同步歌词紧贴人声
-  lyricTickerId = window.setInterval(() => {
-    if (mediaInfo.value.isPlaying && mediaInfo.value.hasSession) {
-      mediaDisplayPos.value = computeLiveMediaPosSecs(mediaInfo.value);
-    }
-  }, 100);
+  // 歌词进度 ticker 改为按需启停（由 applyMediaUpdate -> syncLyricTicker 控制，暂停/无播放时零唤醒）
+  syncLyricTicker();
 
   // 1 秒心流、磁带倒计时、神曲陪伴时长与空闲淡隐判定
   flowTimerId = window.setInterval(() => {
@@ -1056,6 +1222,44 @@ onMounted(async () => {
     await listen<AudioSpectrumPayload>("audio-spectrum", (ev) => {
       spectrumActive.value = ev.payload.active;
       scopeRef.value?.setSpectrum(ev.payload.bands, ev.payload.active);
+
+      // 直接写 CSS 变量驱动歌词低音微脉冲与胶囊 5 柱实时均衡器，完全绕过 Vue 响应式零重渲染开销
+      const el = chassisRef.value;
+      if (!el) return;
+      if (!ev.payload.active || ev.payload.bands.length === 0) {
+        if (smoothBeatEnergy > 0 || smoothVocalEnergy > 0) {
+          smoothBeatEnergy = 0;
+          smoothVocalEnergy = 0;
+          el.style.setProperty("--beat-energy", "0");
+          el.style.setProperty("--vocal-energy", "0");
+          for (let k = 0; k < 5; k++) el.style.setProperty(`--eq${k}`, "0");
+        }
+        return;
+      }
+      const b = ev.payload.bands;
+      const bassRaw = ((b[0] ?? 0) + (b[1] ?? 0) + (b[2] ?? 0) + (b[3] ?? 0)) / 400;
+      let vocalSum = 0;
+      for (let i = 6; i <= 13; i++) vocalSum += b[i] ?? 0;
+      const vocalRaw = vocalSum / 800;
+
+      smoothBeatEnergy =
+        bassRaw > smoothBeatEnergy
+          ? smoothBeatEnergy * 0.35 + bassRaw * 0.65
+          : smoothBeatEnergy * 0.78 + bassRaw * 0.22;
+      smoothVocalEnergy =
+        vocalRaw > smoothVocalEnergy
+          ? smoothVocalEnergy * 0.4 + vocalRaw * 0.6
+          : smoothVocalEnergy * 0.8 + vocalRaw * 0.2;
+
+      el.style.setProperty("--beat-energy", smoothBeatEnergy.toFixed(3));
+      el.style.setProperty("--vocal-energy", smoothVocalEnergy.toFixed(3));
+
+      // 5 柱迷你均衡器采样频段（低音 / 暖中低 / 人声 / 明亮中高频 / 空气泛音）
+      const eqPick = [1, 4, 8, 12, 16];
+      for (let k = 0; k < 5; k++) {
+        const v = Math.min(1, Math.max(0, (b[eqPick[k]] ?? 0) / 100));
+        el.style.setProperty(`--eq${k}`, v.toFixed(2));
+      }
     })
   );
   unlisteners.push(
@@ -1114,9 +1318,11 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  flushPersistToday();
   window.removeEventListener("keydown", onLocalKeydown);
   window.removeEventListener("resize", onWindowResize);
-  cancelAnimationFrame(rafId);
+  window.removeEventListener("beforeunload", flushPersistToday);
+  if (rafId !== 0) cancelAnimationFrame(rafId);
   audioEngine.stopAmbienceNodes();
   if (lyricsAbort) lyricsAbort.abort();
   if (flowTimerId !== null) window.clearInterval(flowTimerId);
@@ -1124,6 +1330,7 @@ onBeforeUnmount(() => {
   if (onboardTimerId !== null) window.clearInterval(onboardTimerId);
   if (bumpTimer !== null) window.clearTimeout(bumpTimer);
   if (milestoneTimer !== null) window.clearTimeout(milestoneTimer);
+  if (lyricMilestoneTimer !== null) window.clearTimeout(lyricMilestoneTimer);
   if (soundToastTimer !== null) window.clearTimeout(soundToastTimer);
   if (volTimer !== null) window.clearTimeout(volTimer);
   if (snapTimer !== null) window.clearTimeout(snapTimer);
@@ -1151,8 +1358,9 @@ function vuCellClass(index: number): string {
     @wheel.prevent="onWheelVolume"
     @contextmenu.prevent="openContextMenu"
   >
-    <!-- 单一雕塑感一体化机身（曜石黑 / 暖白陶双材质统一视觉语言） -->
+    <!-- 单一雕塑感一体化机身（曜石黑 / 暖白陶双材质统一视觉语言 + 专辑双色弥散氛围光） -->
     <div
+      ref="chassisRef"
       data-tauri-drag-region
       class="relative flex h-full w-full cursor-grab flex-col overflow-hidden transition-all duration-200 active:cursor-grabbing"
       :class="[
@@ -1167,22 +1375,46 @@ function vuCellClass(index: number): string {
             : '',
       ]"
     >
-      <!-- 1. 进化版双行 Apple Music 灵动歌词胶囊（324×52：微型封面 + 双行智能滚动歌词/频谱 + 连击 + 悬停切歌） -->
+      <!-- 专辑封面双色弥散流光底层（仅放歌且未淡隐时激活，纯 GPU 合成） -->
+      <div
+        v-if="ambientAuraColors && !effectiveDimmed"
+        class="ambient-aura"
+        :class="isLight ? 'ambient-aura-light' : 'ambient-aura-dark'"
+        :style="{
+          '--aura-primary': ambientAuraColors.primary,
+          '--aura-secondary': ambientAuraColors.secondary,
+        }"
+      />
+
+      <!-- 1. 进化版双行 Apple Music 灵动歌词胶囊（324×52：旋转黑胶封面 + 零裁切动态歌词 + 5 柱实时均衡器 + 连击） -->
       <div
         v-if="compactMode"
         data-tauri-drag-region
-        class="group/mini relative flex h-full w-full items-center gap-2.5 px-2.5"
+        class="group/mini relative z-10 flex h-full w-full items-center gap-2.5 px-3"
         title="双击展开标准仪表 · 悬停可切歌 · 滚轮调敲键音量"
         @dblclick.stop="toggleCompactMode"
       >
-        <!-- 左侧：放歌时显示真实微型圆角专辑封面；无歌时显示连击数 -->
+        <!-- 左侧：放歌时显示缓慢旋转的迷你圆角黑胶唱片（自动放大裁去封面上下的黑边）；无歌时显示连击数 -->
         <div
           v-if="mediaInfo.coverDataUrl && (mediaInfo.isPlaying || spectrumActive)"
           data-tauri-drag-region
-          class="h-[28px] w-[28px] shrink-0 overflow-hidden rounded-[7px] border"
-          :class="isLight ? 'border-black/[0.10]' : 'border-white/[0.12]'"
+          class="relative h-[32px] w-[32px] shrink-0 overflow-hidden rounded-full border shadow-xs"
+          :class="isLight ? 'border-black/[0.14]' : 'border-white/[0.18]'"
         >
-          <img :src="mediaInfo.coverDataUrl" alt="" class="h-full w-full object-cover" />
+          <img
+            :src="mediaInfo.coverDataUrl"
+            alt=""
+            class="vinyl-spin h-full w-full scale-[1.16] object-cover"
+            :class="mediaInfo.isPlaying ? '' : 'vinyl-paused'"
+          />
+          <span
+            class="pointer-events-none absolute top-1/2 left-1/2 h-[6px] w-[6px] -translate-x-1/2 -translate-y-1/2 rounded-full border"
+            :class="
+              isLight
+                ? 'border-black/25 bg-[#efede7]'
+                : 'border-white/30 bg-[#12141a]'
+            "
+          />
         </div>
         <div
           v-else
@@ -1199,62 +1431,50 @@ function vuCellClass(index: number): string {
           </span>
         </div>
 
-        <!-- 中间：优先反馈提示 -> 双行智能滚动歌词（主句+译文/下句预告，间奏自动切呼吸态）-> 迷你频谱 -->
-        <div data-tauri-drag-region class="relative flex h-[32px] min-w-0 flex-1 flex-col justify-center">
+        <!-- 中间：优先提示 -> 零裁切动态双行歌词 -> 无歌词放歌时微频谱+歌名 -> 纯敲键频谱 -->
+        <div data-tauri-drag-region class="relative flex h-[38px] min-w-0 flex-1 flex-col justify-center">
           <span
             v-if="soundToastText"
             data-tauri-drag-region
-            class="truncate text-[10.5px] leading-none font-semibold"
+            class="truncate text-[11px] leading-none font-semibold"
             :style="{ color: panelAccent.hex }"
           >
             {{ soundToastText }}
           </span>
 
-          <template v-else-if="hasLiveLyricsView">
-            <!-- 前奏 / 长间奏呼吸态：展示歌名 + 呼吸点 + 下句预告 -->
-            <template v-if="lyricSnap.isInterlude">
-              <div data-tauri-drag-region class="flex items-center gap-1.5">
-                <span class="flex shrink-0 items-center gap-[2.5px]" :style="{ color: panelAccent.hex }">
-                  <span class="lyric-dot h-[3.5px] w-[3.5px] rounded-full bg-current" />
-                  <span class="lyric-dot lyric-dot-2 h-[3.5px] w-[3.5px] rounded-full bg-current" />
-                  <span class="lyric-dot lyric-dot-3 h-[3.5px] w-[3.5px] rounded-full bg-current" />
-                </span>
-                <span
-                  data-tauri-drag-region
-                  class="truncate text-[11px] leading-[1.2] font-semibold"
-                  :class="isLight ? 'text-zinc-800' : 'text-zinc-100'"
-                >
-                  {{ nowPlayingLine }}
-                </span>
-              </div>
-              <div
-                v-if="lyricSnap.next"
-                data-tauri-drag-region
-                class="mt-[1px] truncate text-[9.5px] leading-tight text-zinc-500"
-              >
-                {{ lyricSnap.next }}
-              </div>
-            </template>
+          <LyricStage
+            v-else-if="hasLiveLyricsView"
+            :snap="lyricSnap"
+            :style-mode="lyricStyle"
+            :accent-hex="panelAccent.hex"
+            :light="isLight"
+            :is-playing="mediaInfo.isPlaying"
+            :now-playing-line="nowPlayingLine"
+            :milestone-flash="lyricMilestoneFlash"
+            size="pill"
+          />
 
-            <!-- 演唱中：主句上滑平滑滚动 + 副行双语译文或下一句预告 -->
-            <template v-else>
-              <div
-                data-tauri-drag-region
-                class="text-[11.5px] leading-[1.2] font-semibold"
-                :class="isLight ? 'text-zinc-900' : 'text-zinc-50'"
-              >
-                <LyricLineView :text="lyricSnap.current" :line-duration="lyricSnap.lineDuration" />
-              </div>
-              <div
-                v-if="lyricSnap.subText || lyricSnap.next"
-                data-tauri-drag-region
-                class="mt-[1px] truncate text-[9.5px] leading-tight"
-                :class="isLight ? 'text-zinc-500' : 'text-zinc-400/80'"
-              >
-                {{ lyricSnap.subText || lyricSnap.next }}
-              </div>
-            </template>
-          </template>
+          <div
+            v-else-if="mediaInfo.isPlaying && nowPlayingLine"
+            data-tauri-drag-region
+            class="flex flex-col justify-center"
+          >
+            <span
+              data-tauri-drag-region
+              class="font-lyric truncate text-[12px] leading-[18px] font-bold"
+              :class="isLight ? 'text-zinc-900' : 'text-zinc-100'"
+            >
+              {{ mediaInfo.title }}
+            </span>
+            <span
+              v-if="mediaInfo.artist"
+              data-tauri-drag-region
+              class="truncate text-[9.5px] leading-[14px] font-medium"
+              :class="isLight ? 'text-zinc-500' : 'text-zinc-400'"
+            >
+              {{ mediaInfo.artist }}
+            </span>
+          </div>
 
           <div v-else data-tauri-drag-region class="h-[22px] w-full">
             <PulseScope
@@ -1304,23 +1524,49 @@ function vuCellClass(index: number): string {
           </div>
         </div>
 
-        <!-- 右侧：封面模式下补一个精巧连击数；滚轮时显示敲键音量 -->
-        <span
-          v-if="volumeHudVisible"
-          class="font-tech shrink-0 text-[9.5px] font-semibold"
-          :style="{ color: panelAccent.hex }"
-        >
-          {{ soundMode === "mute" ? "静音" : `${Math.round(volume * 100)}%` }}
-        </span>
-        <span
-          v-else-if="mediaInfo.coverDataUrl && (mediaInfo.isPlaying || spectrumActive)"
-          data-tauri-drag-region
-          class="font-num shrink-0 text-[12px] leading-none font-bold"
-          :style="{ color: combo > 0 ? accent.hex : undefined }"
-          :class="combo > 0 ? '' : 'text-zinc-500'"
-        >
-          ×{{ combo }}
-        </span>
+        <!-- 右侧：5 柱实时迷你音频均衡器（点击一键切歌词动效）+ 精巧连击数 / 音量 -->
+        <div class="flex shrink-0 items-center gap-2">
+          <button
+            v-if="(mediaInfo.isPlaying || spectrumActive) && !volumeHudVisible"
+            type="button"
+            class="tactile-btn flex h-[22px] items-end gap-[2px] rounded-[6px] px-1 py-1 transition-colors"
+            :class="isLight ? 'hover:bg-black/[0.06]' : 'hover:bg-white/[0.09]'"
+            :title="
+              hasLiveLyricsView
+                ? `点击切换歌词动效（当前：${LYRIC_STYLE_META[lyricStyle].full}）`
+                : '实时音频均衡器'
+            "
+            @click.stop="hasLiveLyricsView ? cycleLyricStyle() : undefined"
+            @dblclick.stop
+          >
+            <span
+              v-for="k in 5"
+              :key="k"
+              class="mini-eq-bar"
+              :style="{
+                backgroundColor: panelAccent.hex,
+                '--eq': `var(--eq${k - 1}, 0)`,
+              }"
+            />
+          </button>
+
+          <span
+            v-if="volumeHudVisible"
+            class="font-tech shrink-0 text-[9.5px] font-semibold"
+            :style="{ color: panelAccent.hex }"
+          >
+            {{ soundMode === "mute" ? "静音" : `${Math.round(volume * 100)}%` }}
+          </span>
+          <span
+            v-else-if="mediaInfo.coverDataUrl && (mediaInfo.isPlaying || spectrumActive)"
+            data-tauri-drag-region
+            class="font-num shrink-0 text-[12.5px] leading-none font-bold"
+            :style="{ color: combo > 0 ? accent.hex : undefined }"
+            :class="combo > 0 ? '' : isLight ? 'text-zinc-400' : 'text-zinc-500'"
+          >
+            ×{{ combo }}
+          </span>
+        </div>
 
         <button
           type="button"
@@ -1338,11 +1584,11 @@ function vuCellClass(index: number): string {
         </button>
 
         <div
-          class="pointer-events-none absolute right-2.5 bottom-0 left-2.5 h-[2px] overflow-hidden rounded-full"
-          :class="isLight ? 'bg-black/[0.08]' : 'bg-white/[0.08]'"
+          class="pointer-events-none absolute right-4 bottom-[2px] left-4 h-[2px] overflow-hidden rounded-full"
+          :class="isLight ? 'bg-black/[0.06]' : 'bg-white/[0.08]'"
         >
           <div
-            class="h-full rounded-full"
+            class="h-full rounded-full transition-[width,background-color] duration-150"
             :style="{
               width: `${bottomRailPct}%`,
               backgroundColor: volumeHudVisible ? panelAccent.hex : accent.hex,
@@ -1355,7 +1601,7 @@ function vuCellClass(index: number): string {
       <template v-else>
         <div
           data-tauri-drag-region
-          class="relative flex h-[86px] shrink-0 items-stretch gap-3 px-3.5 pt-2.5 pb-3"
+          class="relative z-10 flex h-[86px] shrink-0 items-stretch gap-3 px-3.5 pt-2.5 pb-3"
           title="双击折叠为灵动音乐胶囊 · 滚轮调敲键音量 · 右键打开菜单"
           @dblclick.stop="toggleCompactMode"
         >
@@ -1416,25 +1662,56 @@ function vuCellClass(index: number): string {
             </div>
           </div>
 
-          <!-- 中区：3 形态真音频频谱凹槽 + 悬停盲操切歌 + 同步歌词/歌名栏 -->
+          <!-- 中区：频谱叠景动态歌词舞台（40px）+ 悬停盲操切歌 + 底部曲目/动效切换栏 -->
           <div data-tauri-drag-region class="flex min-w-0 flex-1 flex-col justify-between">
             <div
               data-tauri-drag-region
-              class="group/scope relative h-[40px] w-full overflow-hidden rounded-[9px] px-1.5"
+              class="group/scope relative h-[40px] w-full overflow-hidden rounded-[9px] px-2"
               :class="isLight ? 'scope-well-field' : 'scope-well-obsidian'"
             >
-              <PulseScope
-                ref="scopeRef"
-                :accent-hex="accent.hex"
-                :active="combo > 0"
-                :light="isLight"
-                :viz-mode="vizMode"
-              />
+              <!-- 背景律动层：开启同步歌词时自动柔化退居幕后成为实时频谱氛围背景 -->
+              <div
+                data-tauri-drag-region
+                class="absolute inset-0 px-1.5 transition-opacity duration-300"
+                :class="
+                  hasLiveLyricsView
+                    ? isLight
+                      ? 'opacity-22'
+                      : 'opacity-28'
+                    : 'opacity-100'
+                "
+              >
+                <PulseScope
+                  ref="scopeRef"
+                  :accent-hex="accent.hex"
+                  :active="combo > 0"
+                  :light="isLight"
+                  :viz-mode="vizMode"
+                />
+              </div>
+
+              <!-- 前景舞台层：40px 充裕高度零裁切呈现双行动态歌词（悬停切歌时平滑避让） -->
+              <div
+                v-if="hasLiveLyricsView"
+                data-tauri-drag-region
+                class="relative z-[5] flex h-full w-full items-center transition-all duration-150 group-hover/scope:scale-[0.97] group-hover/scope:opacity-0"
+              >
+                <LyricStage
+                  :snap="lyricSnap"
+                  :style-mode="lyricStyle"
+                  :accent-hex="panelAccent.hex"
+                  :light="isLight"
+                  :is-playing="mediaInfo.isPlaying"
+                  :now-playing-line="nowPlayingLine"
+                  :milestone-flash="lyricMilestoneFlash"
+                  size="hud"
+                />
+              </div>
 
               <div
                 v-if="transientOverlay"
-                class="pointer-events-none absolute top-1 left-1.5 rounded-[5px] px-1.5 py-[2px] text-[9.5px] leading-none font-medium"
-                :class="isLight ? 'bg-zinc-900/88 text-white' : 'bg-white/14 text-zinc-50'"
+                class="pointer-events-none absolute top-1 left-1.5 z-20 rounded-[5px] px-1.5 py-[2px] text-[9.5px] leading-none font-medium"
+                :class="isLight ? 'bg-zinc-900/90 text-white' : 'bg-[#12141a]/90 text-zinc-50 ring-1 ring-white/15'"
               >
                 {{ transientOverlay }}
               </div>
@@ -1547,25 +1824,23 @@ function vuCellClass(index: number): string {
                   :style="{ color: mediaInfo.isPlaying ? panelAccent.hex : undefined }"
                   :class="mediaInfo.isPlaying ? '' : 'opacity-60'"
                 />
-                <!-- 标准态演唱中启用智能平滑滚动 + 切句上滑；间奏时自动切回歌名+呼吸点 -->
-                <div
-                  v-if="hasLiveLyricsView && !lyricSnap.isInterlude && lyricSnap.current"
-                  class="min-w-0 flex-1 text-[10px] leading-tight font-medium"
-                >
-                  <LyricLineView :text="lyricSnap.current" :line-duration="lyricSnap.lineDuration" />
-                </div>
-                <span v-else class="flex min-w-0 flex-1 items-center gap-1.5">
-                  <span class="truncate text-[9.5px] font-medium">{{ nowPlayingLine }}</span>
-                  <span
-                    v-if="hasLiveLyricsView && lyricSnap.isInterlude"
-                    class="flex shrink-0 items-center gap-[2px]"
-                    :style="{ color: panelAccent.hex }"
-                  >
-                    <span class="lyric-dot h-[3px] w-[3px] rounded-full bg-current" />
-                    <span class="lyric-dot lyric-dot-2 h-[3px] w-[3px] rounded-full bg-current" />
-                    <span class="lyric-dot lyric-dot-3 h-[3px] w-[3px] rounded-full bg-current" />
-                  </span>
-                </span>
+                <!-- 底部栏解放为纯粹的封面 + 歌名·歌手；右侧附带一键切换歌词动效微芯片 -->
+                <span class="truncate text-[9.5px] font-medium">{{ nowPlayingLine }}</span>
+              </button>
+              <button
+                v-if="hasLiveLyricsView"
+                type="button"
+                class="tactile-btn shrink-0 rounded-[4px] border px-1 py-[1.5px] text-[8.5px] leading-none font-medium"
+                :style="{
+                  borderColor: `${panelAccent.hex}44`,
+                  color: panelAccent.hex,
+                  backgroundColor: isLight ? `${panelAccent.hex}10` : `${panelAccent.hex}18`,
+                }"
+                :title="`当前歌词动效：${LYRIC_STYLE_META[lyricStyle].full}（点击一键切换：扫光 / 滚轮 / 波浪 / 翻牌）`"
+                @click.stop="cycleLyricStyle"
+                @dblclick.stop
+              >
+                {{ LYRIC_STYLE_META[lyricStyle].short }}
               </button>
               <span
                 v-else
@@ -1753,12 +2028,18 @@ function vuCellClass(index: number): string {
           :media-display-pos="mediaDisplayPos"
           :has-synced-lyrics="lyricLines.length > 0"
           :lyric-snap="lyricSnap"
+          :lyric-status="lyricStatus"
+          :lyric-source-label="activeLyricCandidate?.label ?? ''"
+          :lyric-has-word-sync="Boolean(activeLyricCandidate?.hasWordSync)"
+          :lyric-candidate-index="lyricCandidateIdx"
+          :lyric-candidate-count="lyricCandidates.length"
           :lyric-offset-secs="lyricOffsetSecs"
           :spectrum-active="spectrumActive"
           :ambience-mode="ambienceMode"
           :ambience-volume="ambienceVolume"
           :smart-anti-clash="smartAntiClash"
           :show-lyrics="showLyrics"
+          :lyric-style="lyricStyle"
           :dynamic-color="dynamicColor"
           :viz-mode="vizMode"
           :focus-tape-mins="focusTapeMins"
@@ -1776,9 +2057,12 @@ function vuCellClass(index: number): string {
           @update:ambience-volume="updateAmbienceVolume"
           @update:smart-anti-clash="updateSmartAntiClash"
           @update:show-lyrics="updateShowLyrics"
+          @update:lyric-style="updateLyricStyle"
           @update:dynamic-color="updateDynamicColor"
           @update:viz-mode="updateVizMode"
           @nudge-lyric-offset="nudgeLyricOffset"
+          @cycle-lyric-candidate="cycleLyricCandidate"
+          @refresh-lyrics="refreshLyrics"
           @cycle-focus-tape-mins="cycleFocusTapeMins"
           @toggle-focus-tape="toggleFocusTape"
           @cycle-flow-goal="cycleFlowGoal"

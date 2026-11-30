@@ -42,8 +42,10 @@ function hslToHex(h: number, s: number, l: number): string {
 }
 
 export interface AlbumAccent {
-  darkHex: string; // 适配曜石黑的高亮清晰色
-  lightHex: string; // 适配暖白陶的深润高对比色
+  darkHex: string; // 适配曜石黑的高亮清晰主色
+  lightHex: string; // 适配暖白陶的深润高对比主色
+  darkSecondaryHex: string; // 曜石黑弥散氛围辅色
+  lightSecondaryHex: string; // 暖白陶弥散氛围辅色
 }
 
 export async function extractAlbumAccent(coverDataUrl: string): Promise<AlbumAccent | null> {
@@ -65,8 +67,9 @@ export async function extractAlbumAccent(coverDataUrl: string): Promise<AlbumAcc
         ctx.drawImage(img, 0, 0, size, size);
         const data = ctx.getImageData(0, 0, size, size).data;
 
-        // 按 24 个色相桶统计饱和度加权得分，优先抓出唱片最鲜明的主视觉色
-        const buckets = Array.from({ length: 24 }, () => ({
+        // 按 24 个色相桶统计饱和度加权得分，抓出唱片最鲜明的主色与和谐辅色
+        const buckets = Array.from({ length: 24 }, (_, idx) => ({
+          idx,
           weight: 0,
           hSum: 0,
           sSum: 0,
@@ -107,10 +110,28 @@ export async function extractAlbumAccent(coverDataUrl: string): Promise<AlbumAcc
         const avgH = (best.hSum / best.weight) % 360;
         const avgS = Math.min(0.88, Math.max(0.55, best.sSum / best.weight));
 
-        // 曜石黑底上提亮至 0.62 保证通透可读；暖白陶底上压沉至 0.44 保证高对比
-        const darkHex = hslToHex(avgH, avgS, 0.62);
-        const lightHex = hslToHex(avgH, Math.min(0.9, avgS + 0.06), 0.44);
-        resolve({ darkHex, lightHex });
+        // 寻找色相距离 >= 35° 的次优色桶作为流光辅色；单色封面则优雅偏移 +36° 合成邻近调和色
+        let second: (typeof buckets)[number] | null = null;
+        for (const b of buckets) {
+          if (b.weight < 0.25) continue;
+          const h = (b.hSum / b.weight) % 360;
+          const diff = Math.min(Math.abs(h - avgH), 360 - Math.abs(h - avgH));
+          if (diff >= 35 && (!second || b.weight > second.weight)) {
+            second = b;
+          }
+        }
+
+        const secH = second ? (second.hSum / second.weight) % 360 : (avgH + 36) % 360;
+        const secS = second
+          ? Math.min(0.84, Math.max(0.48, second.sSum / second.weight))
+          : Math.max(0.48, avgS - 0.08);
+
+        // 曜石黑底上提亮至 0.64 保证清透发光；暖白陶底上提高饱和度并控亮在 0.42 避免发泥发灰
+        const darkHex = hslToHex(avgH, Math.min(0.92, avgS + 0.04), 0.64);
+        const lightHex = hslToHex(avgH, Math.min(0.94, Math.max(0.68, avgS + 0.12)), 0.42);
+        const darkSecondaryHex = hslToHex(secH, secS, 0.58);
+        const lightSecondaryHex = hslToHex(secH, Math.min(0.88, Math.max(0.6, secS + 0.08)), 0.48);
+        resolve({ darkHex, lightHex, darkSecondaryHex, lightSecondaryHex });
       } catch {
         resolve(null);
       }

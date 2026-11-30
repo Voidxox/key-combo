@@ -18,8 +18,8 @@ import {
 } from "lucide-vue-next";
 import type { AmbienceMode, SoundMode } from "../audio/synthEngine";
 import type { VizMode } from "./PulseScope.vue";
-import LyricLineView from "./LyricLineView.vue";
-import type { LyricSnapshot } from "../utils/lyricsClient";
+import LyricStage from "./LyricStage.vue";
+import type { LyricLookupStatus, LyricMotionStyle, LyricSnapshot } from "../utils/lyricsClient";
 import {
   computeCodingFocusPct,
   formatFlowDuration,
@@ -42,6 +42,7 @@ export interface MediaInfo {
   durationMs: number;
   anchorWallMs: number;
   coverDataUrl: string | null;
+  coverUnchanged?: boolean;
 }
 
 type PanelTab = "music" | "rhythm" | "focus" | "settings";
@@ -63,12 +64,18 @@ const props = defineProps<{
   mediaDisplayPos: number;
   hasSyncedLyrics: boolean;
   lyricSnap: LyricSnapshot;
+  lyricStatus: "idle" | "loading" | LyricLookupStatus;
+  lyricSourceLabel: string;
+  lyricHasWordSync: boolean;
+  lyricCandidateIndex: number;
+  lyricCandidateCount: number;
   lyricOffsetSecs: number;
   spectrumActive: boolean;
   ambienceMode: AmbienceMode;
   ambienceVolume: number;
   smartAntiClash: boolean;
   showLyrics: boolean;
+  lyricStyle: LyricMotionStyle;
   dynamicColor: boolean;
   vizMode: VizMode;
   focusTapeMins: number;
@@ -89,9 +96,12 @@ const emit = defineEmits<{
   "update:ambienceVolume": [value: number];
   "update:smartAntiClash": [value: boolean];
   "update:showLyrics": [value: boolean];
+  "update:lyricStyle": [value: LyricMotionStyle];
   "update:dynamicColor": [value: boolean];
   "update:vizMode": [value: VizMode];
   nudgeLyricOffset: [delta: number];
+  cycleLyricCandidate: [];
+  refreshLyrics: [];
   cycleFocusTapeMins: [];
   toggleFocusTape: [];
   cycleFlowGoal: [];
@@ -251,7 +261,7 @@ onBeforeUnmount(() => {
 <template>
   <!-- 一体化可展开精密 4-Tab 抽屉（匹配 388×356 机身，剩余 ~257px 充裕高度） -->
   <div
-    class="flex min-h-0 flex-1 flex-col overflow-hidden border-t px-3.5 py-2.5"
+    class="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden border-t px-3.5 py-2.5"
     :class="isLight ? 'border-black/[0.08] bg-black/[0.02]' : 'border-white/[0.08] bg-black/[0.22]'"
     @dblclick.stop
   >
@@ -482,12 +492,30 @@ onBeforeUnmount(() => {
             {{ formatTrackTime(mediaDurationSecs) }}
           </span>
 
-          <!-- 单曲歌词时间轴微调（仅在已命中同步歌词时展示，每首歌独立记忆） -->
+          <!-- 单曲歌词版本切换 + 时间轴微调（每首歌独立记忆） -->
           <div
             v-if="showLyrics && hasSyncedLyrics"
             class="flex shrink-0 items-center gap-0.5 pl-1"
-            title="微调当前歌曲歌词同步偏移（-0.5s 延后 / +0.5s 提前，自动记忆）"
+            :title="`词源：${lyricSourceLabel || '同步歌词'} · 可切版本或微调同步偏移`"
           >
+            <button
+              v-if="lyricCandidateCount > 1"
+              type="button"
+              class="font-tech mr-0.5 rounded px-1 py-[1px] text-[8px] leading-none font-medium transition-colors"
+              :style="{ color: accentHex, backgroundColor: isLight ? `${accentHex}14` : `${accentHex}22` }"
+              :title="`当前词源：${lyricSourceLabel}（点击切换候选版本 ${lyricCandidateIndex + 1}/${lyricCandidateCount}）`"
+              @click.stop="emit('cycleLyricCandidate')"
+            >
+              换词 {{ lyricCandidateIndex + 1 }}/{{ lyricCandidateCount }}
+            </button>
+            <span
+              v-else-if="lyricHasWordSync"
+              class="font-tech mr-0.5 rounded px-1 py-[1px] text-[8px] leading-none font-medium"
+              :style="{ color: accentHex, backgroundColor: isLight ? `${accentHex}14` : `${accentHex}20` }"
+              :title="`已启用毫秒级真逐字同步（${lyricSourceLabel}）`"
+            >
+              逐字
+            </span>
             <button
               type="button"
               class="font-tech rounded px-1 py-[1px] text-[8.5px] leading-none transition-colors"
@@ -518,40 +546,86 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 音乐抽屉内置双行实时提词区（调 - / + 偏移时所见即所得） -->
+        <!-- 音乐抽屉内置动态歌词实时预览 + 4 套动效一键切换（所见即所得） -->
         <div
-          v-if="showLyrics && hasSyncedLyrics"
-          class="mt-1.5 flex h-[32px] flex-col justify-center rounded-[6px] px-2"
+          v-if="showLyrics"
+          class="mt-1.5 flex items-center gap-2 rounded-[6px] px-2 py-1"
           :class="isLight ? 'bg-black/[0.04]' : 'bg-black/[0.28]'"
         >
-          <div
-            v-if="lyricSnap.isInterlude"
-            class="flex items-center justify-between gap-2 text-[9.5px] leading-tight"
-          >
-            <span class="flex items-center gap-1" :style="{ color: accentHex }">
-              <span class="lyric-dot h-1 w-1 rounded-full bg-current" />
-              <span class="lyric-dot lyric-dot-2 h-1 w-1 rounded-full bg-current" />
-              <span class="lyric-dot lyric-dot-3 h-1 w-1 rounded-full bg-current" />
-              <span class="ml-0.5 font-medium">间奏呼吸</span>
-            </span>
-            <span v-if="lyricSnap.next" class="truncate text-[9px] text-zinc-500">
-              下句 · {{ lyricSnap.next }}
-            </span>
+          <div class="h-[32px] min-w-0 flex-1">
+            <LyricStage
+              v-if="hasSyncedLyrics"
+              :snap="lyricSnap"
+              :style-mode="lyricStyle"
+              :accent-hex="accentHex"
+              :light="isLight"
+              :is-playing="mediaInfo.isPlaying"
+              size="panel"
+            />
+            <div
+              v-else
+              class="flex h-full items-center justify-between gap-1.5 text-[9.5px] text-zinc-500"
+            >
+              <span class="truncate">
+                {{
+                  lyricStatus === "loading"
+                    ? "正在检索双源逐字歌词…"
+                    : lyricStatus === "instrumental"
+                      ? "纯音乐 · 畅享实时频谱"
+                      : lyricStatus === "not_found"
+                        ? "未匹配到同步歌词"
+                        : "播放音乐即自动同步动态歌词"
+                }}
+              </span>
+              <button
+                v-if="mediaInfo.title && (lyricStatus === 'not_found' || lyricStatus === 'instrumental')"
+                type="button"
+                class="tactile-btn shrink-0 rounded px-1.5 py-[2px] text-[8.5px] font-medium transition-colors"
+                :class="
+                  isLight
+                    ? 'bg-black/[0.07] text-zinc-700 hover:bg-black/[0.13]'
+                    : 'bg-white/[0.09] text-zinc-300 hover:bg-white/[0.16] hover:text-white'
+                "
+                title="绕过缓存重新检索当前曲目歌词"
+                @click.stop="emit('refreshLyrics')"
+              >
+                重查
+              </button>
+            </div>
           </div>
-          <template v-else>
-            <div
-              class="text-[10.5px] leading-[1.2] font-medium"
-              :class="isLight ? 'text-zinc-900' : 'text-zinc-100'"
+
+          <div
+            class="grid shrink-0 grid-cols-2 gap-[3px] rounded-[5px] p-[2px]"
+            :class="isLight ? 'bg-black/[0.05]' : 'bg-white/[0.05]'"
+            title="切换歌词动态展示效果"
+          >
+            <button
+              v-for="m in [
+                { id: 'karaoke', label: '扫光' },
+                { id: 'spring', label: '滚轮' },
+                { id: 'kinetic', label: '波浪' },
+                { id: 'hardware', label: '翻牌' },
+              ] as const"
+              :key="m.id"
+              type="button"
+              class="rounded-[3.5px] px-1.5 py-[2px] text-[8.5px] leading-none font-medium transition-colors"
+              :style="
+                lyricStyle === m.id
+                  ? { backgroundColor: accentHex, color: '#ffffff' }
+                  : undefined
+              "
+              :class="
+                lyricStyle === m.id
+                  ? ''
+                  : isLight
+                    ? 'text-zinc-600 hover:bg-black/[0.06]'
+                    : 'text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200'
+              "
+              @click.stop="emit('update:lyricStyle', m.id)"
             >
-              <LyricLineView :text="lyricSnap.current" :line-duration="lyricSnap.lineDuration" />
-            </div>
-            <div
-              v-if="lyricSnap.subText || lyricSnap.next"
-              class="mt-[1px] truncate text-[9px] leading-tight text-zinc-500"
-            >
-              {{ lyricSnap.subText || lyricSnap.next }}
-            </div>
-          </template>
+              {{ m.label }}
+            </button>
+          </div>
         </div>
       </div>
 

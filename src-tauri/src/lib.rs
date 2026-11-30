@@ -1,12 +1,15 @@
+mod lyrics_net;
 mod music;
 
+use lyrics_net::NeteaseLyricCandidate;
 use music::{MediaInfoPayload, MusicState};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
@@ -14,7 +17,9 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Physical
 #[cfg(windows)]
 use windows::core::{PCWSTR, PWSTR};
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LPARAM, LRESULT, WPARAM,
+};
 #[cfg(windows)]
 use windows::Win32::Globalization::{LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE};
 #[cfg(windows)]
@@ -24,7 +29,7 @@ use windows::Win32::System::Registry::{
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 #[cfg(windows)]
@@ -33,15 +38,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SPACE,
 };
 #[cfg(windows)]
-use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
-};
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
-    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_SIMPLIFY_BYTES: usize = 256 * 1024;
 
 // 像素精确对齐的硬件窗口尺寸常量
 const STD_W: f64 = 388.0;
@@ -164,7 +171,25 @@ struct AppState {
     tray_menus: Mutex<Option<TrayMenuHandles>>,
 }
 
+#[cfg(windows)]
+enum HookEvent {
+    KeyPulse {
+        kind: &'static str,
+        category: &'static str,
+    },
+    ToggleClickThrough,
+    ToggleMute,
+    AltPressed {
+        seq: u64,
+    },
+    AltReleased,
+}
+
 static HOOK_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+#[cfg(windows)]
+static HOOK_EVENT_TX: OnceLock<SyncSender<HookEvent>> = OnceLock::new();
+#[cfg(windows)]
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
 #[cfg(windows)]
 static KEY_PRESSED: [AtomicBool; 256] = {
@@ -208,7 +233,13 @@ fn save_layout(x: Option<i32>, y: Option<i32>, code_only: bool) {
     }
     current.code_only = Some(code_only);
     if let Ok(json) = serde_json::to_string_pretty(&current) {
-        let _ = fs::write(path, json);
+        let tmp_path = path.with_extension("json.tmp");
+        if fs::write(&tmp_path, &json).is_ok() {
+            if fs::rename(&tmp_path, &path).is_err() {
+                let _ = fs::write(&path, &json);
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
     }
 }
 
@@ -276,7 +307,8 @@ fn set_autostart_enabled(enabled: bool) -> bool {
                 false
             }
         } else {
-            RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr())) == ERROR_SUCCESS
+            let rc = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+            rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND
         };
         let _ = RegCloseKey(hkey);
         ok
@@ -288,7 +320,31 @@ fn set_autostart_enabled(_enabled: bool) -> bool {
     false
 }
 
+fn sync_hud_visibility(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let visible =
+        !st.user_hidden.load(Ordering::Relaxed) && !st.fullscreen_paused.load(Ordering::Relaxed);
+    app.state::<Arc<MusicState>>()
+        .hud_visible
+        .store(visible, Ordering::Relaxed);
+}
+
+fn graceful_exit(app: &AppHandle) {
+    app.state::<Arc<MusicState>>().shutdown();
+    #[cfg(windows)]
+    {
+        let tid = HOOK_THREAD_ID.swap(0, Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    app.exit(0);
+}
+
 fn sync_tray_ui(app: &AppHandle) {
+    sync_hud_visibility(app);
     let st = app.state::<AppState>();
     let visible = !st.user_hidden.load(Ordering::Relaxed);
     let locked = st.click_through.load(Ordering::Relaxed);
@@ -316,9 +372,9 @@ fn sync_tray_ui(app: &AppHandle) {
             tags.push("仅IDE");
         }
         let tip = if tags.is_empty() {
-            "KeyCombo v3.0 · 正常显示".to_string()
+            format!("KeyCombo v{APP_VERSION} · 正常显示")
         } else {
-            format!("KeyCombo v3.0 · {}", tags.join(" | "))
+            format!("KeyCombo v{APP_VERSION} · {}", tags.join(" | "))
         };
         let _ = tray.set_tooltip(Some(tip));
     }
@@ -430,6 +486,11 @@ unsafe extern "system" fn low_level_keyboard_proc(
 ) -> LRESULT {
     if code >= 0 && lparam.0 != 0 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        // 忽略自动化脚本/输入法注入的虚拟按键（LLKHF_INJECTED = 0x10），防止假连击和回环
+        if (kb.flags.0 & 0x10) != 0 {
+            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+        }
+
         let vk = kb.vkCode;
         let msg = wparam.0 as u32;
 
@@ -437,27 +498,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
             if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                 let was_down = KEY_PRESSED[vk as usize].swap(true, Ordering::Relaxed);
 
-                // Alt 按下防误触：启动 180ms 延时校验，仅当独立长按 Alt 且未触发组合键（如 Alt+Tab）时才进入接管态
+                // Alt 按下防误触：零新建线程，仅通过无锁有界队列通知工作线程执行 180ms 延时校验
                 if !was_down && is_alt_vk(vk) && !is_ctrl_down() {
-                    if let Some(app) = HOOK_APP_HANDLE.get().cloned() {
+                    if let (Some(app), Some(tx)) = (HOOK_APP_HANDLE.get(), HOOK_EVENT_TX.get()) {
                         let st = app.state::<AppState>();
                         if st.click_through.load(Ordering::Relaxed) {
                             st.alt_chord_used.store(false, Ordering::SeqCst);
                             let seq = st.alt_hold_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                            std::thread::spawn(move || {
-                                std::thread::sleep(Duration::from_millis(180));
-                                let st = app.state::<AppState>();
-                                if st.click_through.load(Ordering::Relaxed)
-                                    && st.alt_hold_seq.load(Ordering::SeqCst) == seq
-                                    && !st.alt_chord_used.load(Ordering::SeqCst)
-                                    && is_alt_down()
-                                    && !is_ctrl_down()
-                                {
-                                    if !st.alt_override.swap(true, Ordering::SeqCst) {
-                                        sync_window_ignore_cursor(&app);
-                                    }
-                                }
-                            });
+                            let _ = tx.try_send(HookEvent::AltPressed { seq });
                         }
                     }
                 }
@@ -472,36 +520,31 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         }
                     }
 
-                    if vk == 0x4C && is_ctrl_down() && is_alt_down() {
-                        if let Some(app) = HOOK_APP_HANDLE.get().cloned() {
-                            std::thread::spawn(move || toggle_click_through_state(&app));
-                        }
-                    } else if vk == 0x4D && is_ctrl_down() && is_alt_down() {
-                        if let Some(app) = HOOK_APP_HANDLE.get() {
-                            let _ = app.emit("toggle-mute", ());
-                        }
-                    } else if let Some(app) = HOOK_APP_HANDLE.get() {
-                        let st = app.state::<AppState>();
-                        if st.pulse_allowed.load(Ordering::Relaxed) {
-                            let cat_code = st.foreground_cat.load(Ordering::Relaxed);
-                            let _ = app.emit(
-                                "key-pulse",
-                                KeyPulsePayload {
+                    if let Some(tx) = HOOK_EVENT_TX.get() {
+                        if vk == 0x4C && is_ctrl_down() && is_alt_down() {
+                            let _ = tx.try_send(HookEvent::ToggleClickThrough);
+                        } else if vk == 0x4D && is_ctrl_down() && is_alt_down() {
+                            let _ = tx.try_send(HookEvent::ToggleMute);
+                        } else if let Some(app) = HOOK_APP_HANDLE.get() {
+                            let st = app.state::<AppState>();
+                            if st.pulse_allowed.load(Ordering::Relaxed) {
+                                let cat_code = st.foreground_cat.load(Ordering::Relaxed);
+                                let _ = tx.try_send(HookEvent::KeyPulse {
                                     kind: classify_vk(vk),
                                     category: category_label(cat_code),
-                                },
-                            );
+                                });
+                            }
                         }
                     }
                 }
             } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
                 KEY_PRESSED[vk as usize].store(false, Ordering::Relaxed);
                 if is_alt_vk(vk) && !is_alt_down() {
-                    if let Some(app) = HOOK_APP_HANDLE.get().cloned() {
+                    if let (Some(app), Some(tx)) = (HOOK_APP_HANDLE.get(), HOOK_EVENT_TX.get()) {
                         let st = app.state::<AppState>();
                         st.alt_hold_seq.fetch_add(1, Ordering::SeqCst);
                         if st.alt_override.swap(false, Ordering::SeqCst) {
-                            std::thread::spawn(move || sync_window_ignore_cursor(&app));
+                            let _ = tx.try_send(HookEvent::AltReleased);
                         }
                     }
                 }
@@ -514,12 +557,76 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
 #[cfg(windows)]
 fn spawn_global_keyboard_hook(app: AppHandle) {
-    let _ = HOOK_APP_HANDLE.set(app);
+    let _ = HOOK_APP_HANDLE.set(app.clone());
+    let (tx, rx) = mpsc::sync_channel::<HookEvent>(64);
+    let _ = HOOK_EVENT_TX.set(tx);
+
+    // 独立异步事件派发线程：承接全部 IPC emit 与 180ms Alt 长按判定，保证 LL 钩子回调微秒级返回永不卡顿系统输入
+    std::thread::Builder::new()
+        .name("key-combo-hook-worker".into())
+        .spawn(move || {
+            let mut pending_alt: Option<(u64, Instant)> = None;
+            loop {
+                let evt = if let Some((seq, deadline)) = pending_alt {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        pending_alt = None;
+                        let st = app.state::<AppState>();
+                        if st.click_through.load(Ordering::Relaxed)
+                            && st.alt_hold_seq.load(Ordering::SeqCst) == seq
+                            && !st.alt_chord_used.load(Ordering::SeqCst)
+                            && is_alt_down()
+                            && !is_ctrl_down()
+                        {
+                            if !st.alt_override.swap(true, Ordering::SeqCst) {
+                                sync_window_ignore_cursor(&app);
+                            }
+                        }
+                        continue;
+                    }
+                    match rx.recv_timeout(rem) {
+                        Ok(e) => Some(e),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(e) => Some(e),
+                        Err(_) => break,
+                    }
+                };
+
+                if let Some(e) = evt {
+                    match e {
+                        HookEvent::KeyPulse { kind, category } => {
+                            let _ = app.emit("key-pulse", KeyPulsePayload { kind, category });
+                        }
+                        HookEvent::ToggleClickThrough => {
+                            toggle_click_through_state(&app);
+                        }
+                        HookEvent::ToggleMute => {
+                            let _ = app.emit("toggle-mute", ());
+                        }
+                        HookEvent::AltPressed { seq } => {
+                            pending_alt = Some((seq, Instant::now() + Duration::from_millis(180)));
+                        }
+                        HookEvent::AltReleased => {
+                            pending_alt = None;
+                            sync_window_ignore_cursor(&app);
+                        }
+                    }
+                }
+            }
+        })
+        .expect("failed to spawn keyboard hook worker thread");
+
     std::thread::Builder::new()
         .name("key-combo-ll-hook".into())
         .spawn(|| unsafe {
+            HOOK_THREAD_ID.store(GetCurrentThreadId(), Ordering::SeqCst);
             let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0)
             else {
+                HOOK_THREAD_ID.store(0, Ordering::SeqCst);
                 return;
             };
             let mut msg = MSG::default();
@@ -528,6 +635,7 @@ fn spawn_global_keyboard_hook(app: AppHandle) {
                 DispatchMessageW(&msg);
             }
             let _ = UnhookWindowsHookEx(hook);
+            HOOK_THREAD_ID.store(0, Ordering::SeqCst);
         })
         .expect("failed to spawn keyboard hook thread");
 }
@@ -538,9 +646,11 @@ fn spawn_global_keyboard_hook(_app: AppHandle) {}
 #[cfg(windows)]
 fn is_fullscreen_busy() -> bool {
     unsafe {
+        // 仅在真正的独占 Direct3D 全屏游戏（QUNS_RUNNING_D3D_FULL_SCREEN）时自动暂停隐藏；
+        // 绝不匹配 QUNS_BUSY，避免多屏/虚拟显示器/无边框应用导致挂件启动后被误隐藏！
         matches!(
             SHQueryUserNotificationState(),
-            Ok(QUNS_RUNNING_D3D_FULL_SCREEN) | Ok(QUNS_BUSY)
+            Ok(QUNS_RUNNING_D3D_FULL_SCREEN)
         )
     }
 }
@@ -867,7 +977,7 @@ fn hide_to_tray(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn quit_app(app: AppHandle) {
-    app.exit(0);
+    graceful_exit(&app);
 }
 
 #[tauri::command]
@@ -880,23 +990,49 @@ fn get_media_info(music_state: tauri::State<'_, Arc<MusicState>>) -> MediaInfoPa
 }
 
 #[tauri::command]
-fn media_play_pause() -> bool {
-    music::control_media_transport("play_pause")
+async fn media_play_pause(music_state: tauri::State<'_, Arc<MusicState>>) -> Result<bool, String> {
+    let st = Arc::clone(music_state.inner());
+    Ok(tauri::async_runtime::spawn_blocking(move || st.send_control("play_pause"))
+        .await
+        .unwrap_or(false))
 }
 
 #[tauri::command]
-fn media_next() -> bool {
-    music::control_media_transport("next")
+async fn media_next(music_state: tauri::State<'_, Arc<MusicState>>) -> Result<bool, String> {
+    let st = Arc::clone(music_state.inner());
+    Ok(tauri::async_runtime::spawn_blocking(move || st.send_control("next"))
+        .await
+        .unwrap_or(false))
 }
 
 #[tauri::command]
-fn media_prev() -> bool {
-    music::control_media_transport("prev")
+async fn media_prev(music_state: tauri::State<'_, Arc<MusicState>>) -> Result<bool, String> {
+    let st = Arc::clone(music_state.inner());
+    Ok(tauri::async_runtime::spawn_blocking(move || st.send_control("prev"))
+        .await
+        .unwrap_or(false))
+}
+
+#[tauri::command]
+async fn search_netease_lyrics(
+    query: String,
+    title: String,
+    artist: String,
+    duration_secs: u32,
+) -> Result<Vec<NeteaseLyricCandidate>, String> {
+    Ok(tauri::async_runtime::spawn_blocking(move || {
+        lyrics_net::search_netease_candidates(&query, &title, &artist, duration_secs)
+    })
+    .await
+    .unwrap_or_default())
 }
 
 /// 调用 Windows 原生 LCMapStringEx(LCMAP_SIMPLIFIED_CHINESE) 将繁体歌词零依赖实时转为标准简体
 #[tauri::command]
 fn to_simplified_chinese(text: String) -> String {
+    if text.len() > MAX_SIMPLIFY_BYTES {
+        return text;
+    }
     #[cfg(windows)]
     unsafe {
         let wide: Vec<u16> = text.encode_utf16().collect();
@@ -1106,6 +1242,7 @@ pub fn run() {
             media_play_pause,
             media_next,
             media_prev,
+            search_netease_lyrics,
             to_simplified_chinese,
             set_hud_layout,
             hide_to_tray,
@@ -1139,7 +1276,7 @@ pub fn run() {
                     sync_tray_ui(app);
                 }
                 "ctx-quit" => {
-                    app.exit(0);
+                    graceful_exit(app);
                 }
                 _ => {}
             }
@@ -1218,7 +1355,7 @@ pub fn run() {
             }
 
             let mut tray = TrayIconBuilder::with_id("key-combo-tray")
-                .tooltip("KeyCombo v3.0 · 正常显示")
+                .tooltip(format!("KeyCombo v{APP_VERSION} · 正常显示"))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
@@ -1285,7 +1422,7 @@ pub fn run() {
                         emit_action_toast(app, "已移回屏幕正中并解锁");
                     }
                     "tray-quit" => {
-                        app.exit(0);
+                        graceful_exit(app);
                     }
                     _ => {}
                 })

@@ -55,7 +55,22 @@ class KeyAudioEngine {
   private ambienceMasterGain: GainNode | null = null;
   private ambienceSource: AudioBufferSourceNode | null = null;
   private ambienceTimer: number | null = null;
+  private idleSuspendTimer: number | null = null;
   private lofiStep = 0;
+
+  private scheduleIdleSuspend() {
+    if (this.idleSuspendTimer !== null) {
+      window.clearTimeout(this.idleSuspendTimer);
+      this.idleSuspendTimer = null;
+    }
+    if (this.ambienceMode !== "off") return;
+    this.idleSuspendTimer = window.setTimeout(() => {
+      this.idleSuspendTimer = null;
+      if (this.ambienceMode === "off" && this.ctx && this.ctx.state === "running") {
+        void this.ctx.suspend();
+      }
+    }, 20000);
+  }
 
   private ensureContext(): AudioContext | null {
     if (typeof window === "undefined") return null;
@@ -155,6 +170,7 @@ class KeyAudioEngine {
     if (combo > 0 && combo % 50 === 0 && kind !== "backspace") {
       this.playMilestoneChime(ctx, now + 0.018, gainScale * 0.46);
     }
+    this.scheduleIdleSuspend();
   }
 
   /** 客制化 POM + 铝壳麻将轴 */
@@ -451,7 +467,14 @@ class KeyAudioEngine {
     this.ambienceVol = Math.min(1, Math.max(0.02, volume));
     this.stopAmbienceNodes();
 
-    if (mode === "off") return;
+    if (mode === "off") {
+      this.scheduleIdleSuspend();
+      return;
+    }
+    if (this.idleSuspendTimer !== null) {
+      window.clearTimeout(this.idleSuspendTimer);
+      this.idleSuspendTimer = null;
+    }
     const ctx = this.ensureContext();
     if (!ctx) return;
 
@@ -600,6 +623,10 @@ class KeyAudioEngine {
   }
 
   public stopAmbienceNodes() {
+    if (this.idleSuspendTimer !== null) {
+      window.clearTimeout(this.idleSuspendTimer);
+      this.idleSuspendTimer = null;
+    }
     if (this.ambienceTimer !== null) {
       window.clearInterval(this.ambienceTimer);
       this.ambienceTimer = null;

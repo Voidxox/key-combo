@@ -211,11 +211,11 @@ export function computeCodingFocusPct(rec: DailyRecord): number {
   return Math.round(((c.ide + c.terminal) / sum) * 100);
 }
 
-export function buildWeekSummaries(todayRec: DailyRecord): DaySummary[] {
+export function buildPastSixDaysSummaries(): DaySummary[] {
   const list: DaySummary[] = [];
-  for (let offset = 6; offset >= 0; offset--) {
+  for (let offset = 6; offset >= 1; offset--) {
     const { key, label } = dateKeyForOffset(offset);
-    const rec = offset === 0 ? todayRec : loadDailyRecord(key);
+    const rec = loadDailyRecord(key);
     list.push({
       key,
       label,
@@ -223,10 +223,30 @@ export function buildWeekSummaries(todayRec: DailyRecord): DaySummary[] {
       best: rec.best,
       peakKpm: rec.peakKpm,
       flowSeconds: rec.flowSeconds,
-      isToday: offset === 0,
+      isToday: false,
     });
   }
   return list;
+}
+
+export function mergeWeekSummaries(pastSix: DaySummary[], todayRec: DailyRecord): DaySummary[] {
+  const { key, label } = dateKeyForOffset(0);
+  return [
+    ...pastSix,
+    {
+      key,
+      label,
+      total: todayRec.total,
+      best: todayRec.best,
+      peakKpm: todayRec.peakKpm,
+      flowSeconds: todayRec.flowSeconds,
+      isToday: true,
+    },
+  ];
+}
+
+export function buildWeekSummaries(todayRec: DailyRecord): DaySummary[] {
+  return mergeWeekSummaries(buildPastSixDaysSummaries(), todayRec);
 }
 
 export function formatShortCount(n: number): string {

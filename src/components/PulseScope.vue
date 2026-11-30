@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { KeyKind } from "../audio/synthEngine";
 
 export type VizMode = "bars" | "mirror" | "wave";
@@ -26,6 +26,7 @@ let velocity = 0;
 let currentVal = 0;
 let rafId = 0;
 let frameCount = 0;
+let resizeObserver: ResizeObserver | null = null;
 
 interface Spark {
   x: number;
@@ -35,6 +36,18 @@ interface Spark {
   life: number;
 }
 const sparks: Spark[] = [];
+
+function scheduleFrame() {
+  if (rafId !== 0 || document.hidden) return;
+  rafId = requestAnimationFrame(draw);
+}
+
+function stopFrame() {
+  if (rafId !== 0) {
+    cancelAnimationFrame(rafId);
+    rafId = 0;
+  }
+}
 
 function injectPulse(kind: KeyKind, milestone: boolean) {
   if (kind === "enter") {
@@ -64,31 +77,36 @@ function injectPulse(kind: KeyKind, milestone: boolean) {
       });
     }
   }
+
+  scheduleFrame();
 }
 
 function setSpectrum(bands: number[], active: boolean) {
   spectrumActive = active;
   if (!active) {
     targetBands.fill(0);
-    return;
+  } else {
+    for (let i = 0; i < BANDS; i++) {
+      targetBands[i] = Math.min(1, Math.max(0, (bands[i] ?? 0) / 100));
+    }
   }
-  for (let i = 0; i < BANDS; i++) {
-    targetBands[i] = Math.min(1, Math.max(0, (bands[i] ?? 0) / 100));
-  }
+  scheduleFrame();
 }
 
 defineExpose({ injectPulse, setSpectrum });
 
 function draw() {
+  rafId = 0;
+  if (document.hidden) return;
+
   const canvas = canvasRef.value;
-  if (!canvas) {
-    rafId = requestAnimationFrame(draw);
-    return;
-  }
+  if (!canvas) return;
 
   const dpr = window.devicePixelRatio || 1;
   const w = canvas.clientWidth;
   const h = canvas.clientHeight;
+  let needsNextFrame = false;
+
   if (w > 0 && h > 0) {
     const bw = Math.round(w * dpr);
     const bh = Math.round(h * dpr);
@@ -101,6 +119,11 @@ function draw() {
     velocity = (velocity + force) * 0.66;
     currentVal += velocity;
     targetImpulse *= 0.72;
+    if (Math.abs(targetImpulse) < 0.001) targetImpulse = 0;
+    if (Math.abs(velocity) < 0.001 && Math.abs(currentVal) < 0.001 && targetImpulse === 0) {
+      velocity = 0;
+      currentVal = 0;
+    }
 
     frameCount++;
     if (frameCount % 2 === 0) {
@@ -110,12 +133,23 @@ function draw() {
       wave[SAMPLES - 1] = currentVal;
     }
 
+    let anyWaveEnergy = Math.abs(currentVal) > 0.002 || Math.abs(velocity) > 0.002;
+    if (!anyWaveEnergy) {
+      for (let i = 0; i < SAMPLES; i++) {
+        if (Math.abs(wave[i]) > 0.003) {
+          anyWaveEnergy = true;
+          break;
+        }
+      }
+    }
+
     let anyBandEnergy = false;
     let avgEnergy = 0;
     for (let i = 0; i < BANDS; i++) {
       const target = spectrumActive ? targetBands[i] : 0;
       const prev = smoothBands[i];
       smoothBands[i] = target > prev ? prev + (target - prev) * 0.42 : prev + (target - prev) * 0.16;
+      if (smoothBands[i] < 0.002 && !spectrumActive) smoothBands[i] = 0;
       if (smoothBands[i] > peakCaps[i]) {
         peakCaps[i] = smoothBands[i];
       } else {
@@ -299,17 +333,49 @@ function draw() {
 
       ctx.restore();
     }
+
+    // 仅在存在活跃频谱、波形残余、连击态或火花时继续申请下一帧；彻底静止后 0% GPU/CPU 休眠
+    needsNextFrame = spectrumActive || anyBandEnergy || anyWaveEnergy || sparks.length > 0;
   }
 
-  rafId = requestAnimationFrame(draw);
+  if (needsNextFrame) {
+    scheduleFrame();
+  }
 }
 
+function onVisibilityChange() {
+  if (document.hidden) {
+    stopFrame();
+  } else {
+    scheduleFrame();
+  }
+}
+
+watch(
+  () => [props.accentHex, props.light, props.vizMode, props.active],
+  () => {
+    scheduleFrame();
+  }
+);
+
 onMounted(() => {
-  rafId = requestAnimationFrame(draw);
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  if (canvasRef.value && typeof ResizeObserver !== "undefined") {
+    resizeObserver = new ResizeObserver(() => {
+      scheduleFrame();
+    });
+    resizeObserver.observe(canvasRef.value);
+  }
+  scheduleFrame();
 });
 
 onBeforeUnmount(() => {
-  cancelAnimationFrame(rafId);
+  stopFrame();
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+  if (resizeObserver) {
+    resizeObserver.disconnect();
+    resizeObserver = null;
+  }
 });
 </script>
 

@@ -30,6 +30,17 @@ body,
   font-feature-settings: "zero" 0;
 }
 
+.font-lyric {
+  font-family:
+    "PingFang SC",
+    "HarmonyOS Sans SC",
+    "MiSans",
+    "Segoe UI Variable Display",
+    "Microsoft YaHei UI",
+    system-ui,
+    sans-serif;
+}
+
 /* 主题 1: 曜石黑 Obsidian — 一体化阳极氧化暗黑机身 */
 .surface-obsidian {
   background: linear-gradient(180deg, #1b1d24 0%, #12141a 56%, #0c0e13 100%);
@@ -76,7 +87,7 @@ body,
   transform: translateY(0.5px) scale(0.97);
 }
 
-/* 歌词切句克制上滑淡入（Apple Music 同款轻量纵移） */
+/* 歌词切句克制上滑淡入（兼容保留） */
 .lyric-rise-enter-active,
 .lyric-rise-leave-active {
   transition:
@@ -94,7 +105,369 @@ body,
   transform: translateY(-5px);
 }
 
-/* 前奏 / 间奏柔和三点呼吸节奏 */
+/* ==========================================================================
+   动态歌词舞台引擎 v2（4 套高辨识度动效 + 音频共振 + 双主题高对比校准）
+   ========================================================================== */
+
+/* 1. 逐字柔光浮起波浪（Apple Music 同款：字字轻抬点亮，绝不劈裂单字） */
+.lyric-c-tok {
+  transform-origin: center bottom;
+  transition:
+    transform 240ms cubic-bezier(0.22, 1.38, 0.36, 1),
+    color 180ms ease,
+    opacity 180ms ease;
+  will-change: transform;
+}
+
+.lyric-theme-dark .lyric-c-wait {
+  color: rgba(255, 255, 255, 0.36);
+}
+.lyric-theme-dark .lyric-c-lead {
+  color: rgba(255, 255, 255, 0.72);
+  transform: translate3d(0, -0.7px, 0);
+}
+.lyric-theme-dark .lyric-c-crest {
+  color: color-mix(in srgb, var(--lyric-accent, #34d399) 76%, #ffffff);
+  transform: translate3d(0, -2px, 0) scale(1.07);
+}
+.lyric-theme-dark .lyric-c-done {
+  color: #ffffff;
+  transform: translate3d(0, 0, 0);
+}
+
+.lyric-theme-light .lyric-c-wait {
+  color: rgba(24, 24, 27, 0.34);
+}
+.lyric-theme-light .lyric-c-lead {
+  color: rgba(24, 24, 27, 0.68);
+  transform: translate3d(0, -0.7px, 0);
+}
+.lyric-theme-light .lyric-c-crest {
+  color: var(--lyric-accent, #ff5500);
+  transform: translate3d(0, -2px, 0) scale(1.07);
+}
+.lyric-theme-light .lyric-c-done {
+  color: #111216;
+  transform: translate3d(0, 0, 0);
+}
+
+/* 流体切句并发双槽景深上滑（彻底消除 out-in 空闪） */
+.lyric-fluid-enter-active {
+  transition:
+    opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 310ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 250ms ease-out;
+}
+.lyric-fluid-leave-active {
+  transition:
+    opacity 190ms cubic-bezier(0.4, 0, 1, 1),
+    transform 230ms cubic-bezier(0.4, 0, 1, 1),
+    filter 190ms ease-in;
+}
+.lyric-fluid-enter-from {
+  opacity: 0;
+  transform: translate3d(0, 12px, 0) scale(0.96);
+  filter: blur(1.4px);
+}
+.lyric-fluid-leave-to {
+  opacity: 0;
+  transform: translate3d(0, -12px, 0) scale(0.95);
+  filter: blur(1.8px);
+}
+
+/* 2. 物理弹簧提词滚轮 + 左侧垂直律动标尺 + 低音微脉冲 */
+.lyric-spring-bar {
+  position: relative;
+  width: 2.5px;
+  height: 11px;
+  border-radius: 999px;
+  overflow: hidden;
+}
+.lyric-theme-dark .lyric-spring-bar {
+  background: rgba(255, 255, 255, 0.16);
+}
+.lyric-theme-light .lyric-spring-bar {
+  background: rgba(24, 24, 27, 0.13);
+}
+.lyric-spring-bar-fill {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  height: var(--lp, 0%);
+  border-radius: 999px;
+  background: var(--lyric-accent, #34d399);
+}
+
+.lyric-theme-dark .lyric-spring-text {
+  color: #ffffff;
+}
+.lyric-theme-light .lyric-spring-text {
+  color: #111216;
+}
+.lyric-spring-beat {
+  transform-origin: left center;
+  scale: calc(1 + var(--beat-energy, 0) * 0.028);
+  transition: scale 90ms ease-out;
+}
+
+.lyric-spring-enter-active {
+  transition:
+    opacity 280ms ease-out,
+    transform 400ms cubic-bezier(0.22, 1.32, 0.36, 1),
+    filter 280ms ease-out;
+}
+.lyric-spring-leave-active {
+  transition:
+    opacity 200ms ease-in,
+    transform 240ms cubic-bezier(0.4, 0, 0.8, 1),
+    filter 200ms ease-in;
+}
+.lyric-spring-enter-from {
+  opacity: 0;
+  transform: translate3d(0, 16px, 0) scale(0.87);
+  filter: blur(2px);
+}
+.lyric-spring-leave-to {
+  opacity: 0;
+  transform: translate3d(0, -15px, 0) scale(0.87);
+  filter: blur(2.4px);
+}
+
+/* 3. 动态海报错峰弹跳（Kinetic Pop + 微倾回正 + 跟随高亮底线） */
+@keyframes lyric-kinetic-pop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 9px, 0) scale(0.82) rotate(-5deg);
+    filter: blur(1.4px);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
+    filter: blur(0);
+  }
+}
+
+.lyric-k-tok {
+  transform-origin: center bottom;
+  animation: lyric-kinetic-pop 340ms cubic-bezier(0.22, 1.4, 0.36, 1) both;
+  transition:
+    color 160ms ease,
+    transform 200ms cubic-bezier(0.22, 1.36, 0.36, 1);
+}
+
+.lyric-theme-dark .lyric-k-wait {
+  color: rgba(255, 255, 255, 0.42);
+}
+.lyric-theme-dark .lyric-k-sung {
+  color: #ffffff;
+}
+.lyric-theme-dark .lyric-k-hot {
+  color: color-mix(in srgb, var(--lyric-accent, #34d399) 75%, #ffffff);
+  transform: translate3d(0, -2px, 0) scale(1.09);
+}
+
+.lyric-theme-light .lyric-k-wait {
+  color: rgba(24, 24, 27, 0.38);
+}
+.lyric-theme-light .lyric-k-sung {
+  color: #111216;
+}
+.lyric-theme-light .lyric-k-hot {
+  color: var(--lyric-accent, #ff5500);
+  transform: translate3d(0, -2px, 0) scale(1.09);
+}
+
+.lyric-k-rail {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: var(--lp, 0%);
+  height: 1.5px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in srgb, var(--lyric-accent, #34d399) 45%, transparent) 45%,
+    var(--lyric-accent, #34d399) 100%
+  );
+  pointer-events: none;
+}
+
+.lyric-kinetic-line-leave-active {
+  transition:
+    opacity 170ms ease-in,
+    transform 190ms ease-in;
+}
+.lyric-kinetic-line-leave-to {
+  opacity: 0;
+  transform: translate3d(0, -10px, 0) scale(0.95);
+}
+
+/* 4. 博朗/OP-1 工业机械翻牌 + 磁带标尺游标 */
+.lyric-hardware-line {
+  position: relative;
+  padding-bottom: 1px;
+}
+.lyric-theme-dark .lyric-hw-text {
+  color: #f4f4f5;
+  letter-spacing: -0.015em;
+}
+.lyric-theme-light .lyric-hw-text {
+  color: #141418;
+  letter-spacing: -0.015em;
+}
+.lyric-hw-track {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 2px;
+  pointer-events: none;
+  background-image: radial-gradient(circle, currentColor 0.7px, transparent 0.7px);
+  background-size: 5px 2px;
+  background-repeat: repeat-x;
+  opacity: 0.22;
+}
+.lyric-hw-head {
+  position: absolute;
+  top: 0;
+  left: var(--lp, 0%);
+  width: 6px;
+  height: 2px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: var(--lyric-accent, #34d399);
+  opacity: 1;
+}
+
+.lyric-flap-enter-active {
+  transform-origin: center top;
+  transition:
+    opacity 220ms ease-out,
+    transform 330ms cubic-bezier(0.18, 1.26, 0.32, 1);
+}
+.lyric-flap-leave-active {
+  transform-origin: center bottom;
+  transition:
+    opacity 150ms ease-in,
+    transform 190ms cubic-bezier(0.4, 0, 1, 1);
+}
+.lyric-flap-enter-from {
+  opacity: 0;
+  transform: perspective(260px) rotateX(-78deg) translate3d(0, 3px, 0);
+}
+.lyric-flap-leave-to {
+  opacity: 0;
+  transform: perspective(260px) rotateX(68deg) translate3d(0, -3px, 0);
+}
+
+/* 迷你黑胶缓慢旋转（暂停时立即停帧零消耗） */
+@keyframes vinyl-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.vinyl-spin {
+  animation: vinyl-rotate 18s linear infinite;
+}
+
+.vinyl-paused {
+  animation-play-state: paused;
+}
+
+/* 胶囊右侧 5 柱实时音频迷你均衡器（纯 CSS transform GPU 驱动） */
+.mini-eq-bar {
+  width: 2px;
+  height: 13px;
+  border-radius: 999px;
+  transform-origin: center bottom;
+  transform: scaleY(calc(0.22 + var(--eq, 0) * 0.78));
+  transition: transform 75ms ease-out;
+}
+
+/* 副行延迟跟进上滑（译文 / 下句预告） */
+.lyric-sub-rise-enter-active {
+  transition:
+    opacity 240ms ease-out 65ms,
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1) 65ms;
+}
+.lyric-sub-rise-leave-active {
+  transition:
+    opacity 150ms ease-in,
+    transform 160ms ease-in;
+}
+.lyric-sub-rise-enter-from {
+  opacity: 0;
+  transform: translate3d(0, 6px, 0);
+}
+.lyric-sub-rise-leave-to {
+  opacity: 0;
+  transform: translate3d(0, -6px, 0);
+}
+
+/* 连击里程碑星尘扫光彩蛋 */
+@keyframes lyric-shimmer-sweep {
+  0% {
+    transform: translate3d(-120%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.75;
+  }
+  100% {
+    transform: translate3d(240%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+.lyric-milestone-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 42%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    color-mix(in srgb, var(--lyric-accent, #34d399) 55%, #ffffff),
+    transparent
+  );
+  pointer-events: none;
+  animation: lyric-shimmer-sweep 560ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* 专辑双色弥散氛围流光背景（无无限位移重绘，仅随切歌和低音微呼吸，极低 GPU 占用） */
+.ambient-aura {
+  pointer-events: none;
+  position: absolute;
+  inset: -6px;
+  background:
+    radial-gradient(
+      62% 95% at 22% 35%,
+      color-mix(in srgb, var(--aura-primary, #34d399) 28%, transparent) 0%,
+      transparent 72%
+    ),
+    radial-gradient(
+      58% 90% at 80% 72%,
+      color-mix(in srgb, var(--aura-secondary, #38bdf8) 24%, transparent) 0%,
+      transparent 74%
+    );
+  transition: opacity 220ms ease-out;
+}
+
+.ambient-aura-dark {
+  opacity: calc(0.42 + var(--beat-energy, 0) * 0.36);
+}
+
+.ambient-aura-light {
+  opacity: calc(0.24 + var(--beat-energy, 0) * 0.22);
+}
+
+/* 前奏 / 间奏柔和三点呼吸节奏（备用） */
 @keyframes lyric-breathe {
   0%,
   100% {
@@ -117,4 +490,12 @@ body,
 
 .lyric-dot-3 {
   animation-delay: 0.44s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ambient-aura,
+  .lyric-k-tok,
+  .lyric-milestone-shimmer::after {
+    animation: none !important;
+  }
 }
