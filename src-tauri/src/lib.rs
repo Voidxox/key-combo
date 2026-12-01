@@ -18,7 +18,8 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Physical
 use windows::core::{PCWSTR, PWSTR};
 #[cfg(windows)]
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LPARAM, LRESULT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+    LPARAM, LRESULT, WPARAM,
 };
 #[cfg(windows)]
 use windows::Win32::Globalization::{LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE};
@@ -29,7 +30,7 @@ use windows::Win32::System::Registry::{
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    CreateMutexW, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 #[cfg(windows)]
@@ -41,10 +42,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, PostThreadMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, FindWindowW, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, PostThreadMessageW, SetForegroundWindow, SetWindowsHookExW,
+    ShowWindow, TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, SW_SHOW,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -123,9 +124,18 @@ fn classify_process_name(proc_lower: &str) -> u8 {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyPulsePayload {
-    /// 严守隐私：仅发送匿名节奏类别与当前前台大类，绝不记录或透传具体字符/键码
+    /// 严守隐私：仅发送匿名节奏类别、前台大类与粗粒度 7 分区水平声像（-0.4..+0.4），绝不记录或透传具体字符/键码
     pub kind: &'static str,
     pub category: &'static str,
+    pub pan: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyReleasePayload {
+    /// 仅用于拟真机械轴松手回弹音（Upstroke），不参与任何连击或统计计数
+    pub kind: &'static str,
+    pub pan: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,6 +153,7 @@ struct PersistedLayout {
     x: Option<i32>,
     y: Option<i32>,
     code_only: Option<bool>,
+    compact: Option<bool>,
 }
 
 struct TrayMenuHandles {
@@ -176,9 +187,15 @@ enum HookEvent {
     KeyPulse {
         kind: &'static str,
         category: &'static str,
+        pan: f32,
+    },
+    KeyRelease {
+        kind: &'static str,
+        pan: f32,
     },
     ToggleClickThrough,
     ToggleMute,
+    ToggleCompact,
     AltPressed {
         seq: u64,
     },
@@ -217,7 +234,7 @@ fn load_layout() -> PersistedLayout {
         .unwrap_or_default()
 }
 
-fn save_layout(x: Option<i32>, y: Option<i32>, code_only: bool) {
+fn save_layout(x: Option<i32>, y: Option<i32>, code_only: bool, compact: Option<bool>) {
     let Some(path) = layout_file_path() else {
         return;
     };
@@ -231,6 +248,9 @@ fn save_layout(x: Option<i32>, y: Option<i32>, code_only: bool) {
     if y.is_some() {
         current.y = y;
     }
+    if compact.is_some() {
+        current.compact = compact;
+    }
     current.code_only = Some(code_only);
     if let Ok(json) = serde_json::to_string_pretty(&current) {
         let tmp_path = path.with_extension("json.tmp");
@@ -240,6 +260,43 @@ fn save_layout(x: Option<i32>, y: Option<i32>, code_only: bool) {
                 let _ = fs::remove_file(&tmp_path);
             }
         }
+    }
+}
+
+#[cfg(windows)]
+struct SingleInstanceGuard(HANDLE);
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Windows 单实例互斥守卫：若已有 KeyCombo 运行，唤醒已有挂件并静默退出，杜绝双钩子重影敲键声
+#[cfg(windows)]
+fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    unsafe {
+        let name = to_wide_null("Local\\KeyCombo_SingleInstance_Mutex_v1");
+        let Ok(handle) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else {
+            return None;
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            let title = to_wide_null("KeyCombo");
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+                if !hwnd.0.is_null() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
     }
 }
 
@@ -478,6 +535,28 @@ fn classify_vk(vk: u32) -> &'static str {
     }
 }
 
+/// 匿名 7 分区横向空间声像映射（模拟真实键盘左右声场，多键共用同一粗分区，绝不泄露具体键码）
+#[cfg(windows)]
+fn classify_vk_pan(vk: u32) -> f32 {
+    match vk {
+        // 最左区：Esc, Tab, Caps, `, 1, 2, Q, A, Z
+        0x1B | 0x09 | 0x14 | 0xC0 | 0x31 | 0x32 | 0x51 | 0x41 | 0x5A => -0.40,
+        // 左中区：3, 4, W, E, S, D, X, C
+        0x33 | 0x34 | 0x57 | 0x45 | 0x53 | 0x44 | 0x58 | 0x43 => -0.22,
+        // 偏左中区：5, 6, R, T, F, G, V, B
+        0x35 | 0x36 | 0x52 | 0x54 | 0x46 | 0x47 | 0x56 | 0x42 => -0.08,
+        // 正中区：Space, 7, Y, H, N
+        0x20 | 0x37 | 0x59 | 0x48 | 0x4E => 0.0,
+        // 偏右中区：8, 9, U, I, J, K, M, ','
+        0x38 | 0x39 | 0x55 | 0x49 | 0x4A | 0x4B | 0x4D | 0xBC => 0.10,
+        // 右中区：0, -, O, P, L, ';', '.', '/'
+        0x30 | 0xBD | 0x4F | 0x50 | 0x4C | 0xBA | 0xBE | 0xBF => 0.25,
+        // 最右区：Enter, Backspace, =, [, ], \, ', Delete, 方向键与小键盘
+        0x0D | 0x08 | 0xBB | 0xDB | 0xDD | 0xDC | 0xDE | 0x2E | 0x25..=0x28 | 0x60..=0x6F => 0.40,
+        _ => 0.0,
+    }
+}
+
 #[cfg(windows)]
 unsafe extern "system" fn low_level_keyboard_proc(
     code: i32,
@@ -525,6 +604,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             let _ = tx.try_send(HookEvent::ToggleClickThrough);
                         } else if vk == 0x4D && is_ctrl_down() && is_alt_down() {
                             let _ = tx.try_send(HookEvent::ToggleMute);
+                        } else if vk == 0x50 && is_ctrl_down() && is_alt_down() {
+                            let _ = tx.try_send(HookEvent::ToggleCompact);
                         } else if let Some(app) = HOOK_APP_HANDLE.get() {
                             let st = app.state::<AppState>();
                             if st.pulse_allowed.load(Ordering::Relaxed) {
@@ -532,19 +613,29 @@ unsafe extern "system" fn low_level_keyboard_proc(
                                 let _ = tx.try_send(HookEvent::KeyPulse {
                                     kind: classify_vk(vk),
                                     category: category_label(cat_code),
+                                    pan: classify_vk_pan(vk),
                                 });
                             }
                         }
                     }
                 }
             } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-                KEY_PRESSED[vk as usize].store(false, Ordering::Relaxed);
+                let was_down = KEY_PRESSED[vk as usize].swap(false, Ordering::Relaxed);
                 if is_alt_vk(vk) && !is_alt_down() {
                     if let (Some(app), Some(tx)) = (HOOK_APP_HANDLE.get(), HOOK_EVENT_TX.get()) {
                         let st = app.state::<AppState>();
                         st.alt_hold_seq.fetch_add(1, Ordering::SeqCst);
                         if st.alt_override.swap(false, Ordering::SeqCst) {
                             let _ = tx.try_send(HookEvent::AltReleased);
+                        }
+                    }
+                } else if was_down && !is_pure_modifier(vk) {
+                    if let (Some(app), Some(tx)) = (HOOK_APP_HANDLE.get(), HOOK_EVENT_TX.get()) {
+                        if app.state::<AppState>().pulse_allowed.load(Ordering::Relaxed) {
+                            let _ = tx.try_send(HookEvent::KeyRelease {
+                                kind: classify_vk(vk),
+                                pan: classify_vk_pan(vk),
+                            });
                         }
                     }
                 }
@@ -598,14 +689,28 @@ fn spawn_global_keyboard_hook(app: AppHandle) {
 
                 if let Some(e) = evt {
                     match e {
-                        HookEvent::KeyPulse { kind, category } => {
-                            let _ = app.emit("key-pulse", KeyPulsePayload { kind, category });
+                        HookEvent::KeyPulse {
+                            kind,
+                            category,
+                            pan,
+                        } => {
+                            let ms = app.state::<Arc<MusicState>>();
+                            if ms.key_sound_active.load(Ordering::Relaxed) {
+                                ms.last_key_audio_ms.store(now_ms(), Ordering::Relaxed);
+                            }
+                            let _ = app.emit("key-pulse", KeyPulsePayload { kind, category, pan });
+                        }
+                        HookEvent::KeyRelease { kind, pan } => {
+                            let _ = app.emit("key-release", KeyReleasePayload { kind, pan });
                         }
                         HookEvent::ToggleClickThrough => {
                             toggle_click_through_state(&app);
                         }
                         HookEvent::ToggleMute => {
                             let _ = app.emit("toggle-mute", ());
+                        }
+                        HookEvent::ToggleCompact => {
+                            let _ = app.emit("ctx-toggle-compact", ());
                         }
                         HookEvent::AltPressed { seq } => {
                             pending_alt = Some((seq, Instant::now() + Duration::from_millis(180)));
@@ -717,7 +822,12 @@ fn spawn_context_and_snap_watcher(app: AppHandle) {
                         let px = st.pending_x.load(Ordering::Relaxed);
                         let py = st.pending_y.load(Ordering::Relaxed);
                         let (sx, sy) = snap_window_to_edges(&app, px, py);
-                        save_layout(Some(sx), Some(sy), st.code_only.load(Ordering::Relaxed));
+                        save_layout(
+                            Some(sx),
+                            Some(sy),
+                            st.code_only.load(Ordering::Relaxed),
+                            None,
+                        );
                     }
                 }
 
@@ -883,8 +993,9 @@ fn dock_bottom_right(app: &AppHandle) {
     if let Some(m) = monitor {
         let area = m.work_area();
         let scale = m.scale_factor();
-        let win_w = (STD_W * scale) as i32;
-        let win_h = (STD_H * scale) as i32;
+        let outer = win.outer_size().ok();
+        let win_w = outer.map(|s| s.width as i32).unwrap_or((STD_W * scale) as i32);
+        let win_h = outer.map(|s| s.height as i32).unwrap_or((STD_H * scale) as i32);
         let margin = (20.0 * scale) as i32;
         let x = area.position.x + (area.size.width as i32) - win_w - margin;
         let y = area.position.y + (area.size.height as i32) - win_h - margin;
@@ -899,6 +1010,15 @@ fn dock_bottom_right(app: &AppHandle) {
 
 fn restore_or_dock_initial_position(app: &AppHandle) {
     let saved = load_layout();
+    if let Some(win) = app.get_webview_window("main") {
+        // 启动前即按上次形态预置窗口尺寸，配合 visible: false 实现开机零闪跳
+        if saved.compact == Some(true) {
+            let st = app.state::<AppState>();
+            st.snapping.store(true, Ordering::SeqCst);
+            let _ = win.set_size(LogicalSize::new(COMPACT_W, COMPACT_H));
+            st.snapping.store(false, Ordering::SeqCst);
+        }
+    }
     if let (Some(x), Some(y)) = (saved.x, saved.y) {
         if is_point_inside_any_monitor(app, x, y) {
             if let Some(win) = app.get_webview_window("main") {
@@ -950,8 +1070,24 @@ fn set_click_through(app: AppHandle, enabled: bool) -> Result<(), String> {
 fn set_code_only(app: AppHandle, enabled: bool) -> Result<(), String> {
     let st = app.state::<AppState>();
     st.code_only.store(enabled, Ordering::SeqCst);
-    save_layout(None, None, enabled);
+    save_layout(None, None, enabled, None);
     emit_interaction_status(&app);
+    Ok(())
+}
+
+/// 同步本进程自身音频活跃态（敲键音效 / 专注底噪），防止 WASAPI Loopback 自激误亮频谱
+#[tauri::command]
+fn set_audio_feedback_state(
+    ambience_active: bool,
+    key_sound_active: bool,
+    music_state: tauri::State<'_, Arc<MusicState>>,
+) -> Result<(), String> {
+    music_state
+        .self_ambience_active
+        .store(ambience_active, Ordering::Relaxed);
+    music_state
+        .key_sound_active
+        .store(key_sound_active, Ordering::Relaxed);
     Ok(())
 }
 
@@ -1009,6 +1145,17 @@ async fn media_next(music_state: tauri::State<'_, Arc<MusicState>>) -> Result<bo
 async fn media_prev(music_state: tauri::State<'_, Arc<MusicState>>) -> Result<bool, String> {
     let st = Arc::clone(music_state.inner());
     Ok(tauri::async_runtime::spawn_blocking(move || st.send_control("prev"))
+        .await
+        .unwrap_or(false))
+}
+
+#[tauri::command]
+async fn media_seek(
+    position_ms: u64,
+    music_state: tauri::State<'_, Arc<MusicState>>,
+) -> Result<bool, String> {
+    let st = Arc::clone(music_state.inner());
+    Ok(tauri::async_runtime::spawn_blocking(move || st.seek(position_ms))
         .await
         .unwrap_or(false))
 }
@@ -1096,9 +1243,9 @@ fn show_context_menu(app: AppHandle, compact: bool) -> Result<(), String> {
         .load(Ordering::Relaxed);
 
     let compact_label = if compact {
-        "展开标准仪表（双击）"
+        "展开标准仪表 (Ctrl+Alt+P)"
     } else {
-        "折叠迷你药丸（双击）"
+        "折叠灵动胶囊 (Ctrl+Alt+P)"
     };
     let m_panel = MenuItem::with_id(&app, "ctx-panel", "打开 / 收起音乐与数据面板", true, None::<&str>)
         .map_err(|e| e.to_string())?;
@@ -1199,13 +1346,26 @@ fn set_hud_layout(
         ny = ny.clamp(area.position.y, max_y.max(area.position.y));
 
         let _ = win.set_position(PhysicalPosition::new(nx, ny));
-        save_layout(Some(nx), Some(ny), st.code_only.load(Ordering::Relaxed));
+        save_layout(
+            Some(nx),
+            Some(ny),
+            st.code_only.load(Ordering::Relaxed),
+            Some(compact),
+        );
+    } else {
+        save_layout(None, None, st.code_only.load(Ordering::Relaxed), Some(compact));
     }
     st.snapping.store(false, Ordering::SeqCst);
     Ok(())
 }
 
 pub fn run() {
+    #[cfg(windows)]
+    let _single_instance = match acquire_single_instance() {
+        Some(guard) => guard,
+        None => return,
+    };
+
     let saved = load_layout();
     let initial_code_only = saved.code_only.unwrap_or(false);
 
@@ -1237,11 +1397,13 @@ pub fn run() {
             set_click_through,
             set_code_only,
             set_autostart,
+            set_audio_feedback_state,
             get_interaction_status,
             get_media_info,
             media_play_pause,
             media_next,
             media_prev,
+            media_seek,
             search_netease_lyrics,
             to_simplified_chinese,
             set_hud_layout,
@@ -1376,6 +1538,8 @@ pub fn run() {
                         }
                     }
                     "tray-panel" => {
+                        // 从托盘显式展开控台面板时自动解锁穿透，确保面板内按钮立即可点
+                        apply_click_through(app, false);
                         app.state::<AppState>()
                             .user_hidden
                             .store(false, Ordering::SeqCst);
@@ -1391,7 +1555,7 @@ pub fn run() {
                         let st = app.state::<AppState>();
                         let next = !st.code_only.load(Ordering::SeqCst);
                         st.code_only.store(next, Ordering::SeqCst);
-                        save_layout(None, None, next);
+                        save_layout(None, None, next, None);
                         emit_interaction_status(app);
                         emit_action_toast(
                             app,
@@ -1480,6 +1644,8 @@ pub fn run() {
                     st.last_move_ms.store(now_ms(), Ordering::Relaxed);
                     st.has_pending_move.store(true, Ordering::Relaxed);
                 }
+            } else if let WindowEvent::ScaleFactorChanged { .. } = event {
+                let _ = window.app_handle().emit("dpi-changed", ());
             }
         })
         .run(tauri::generate_context!())

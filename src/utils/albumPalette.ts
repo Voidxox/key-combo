@@ -48,6 +48,21 @@ export interface AlbumAccent {
   lightSecondaryHex: string; // 暖白陶弥散氛围辅色
 }
 
+/**
+ * 基于 WCAG 相对亮度计算高对比度前景色，防止浅黄/嫩绿/亮青封面底色配白字发虚看不清
+ */
+export function getContrastInk(hex: string): "#111216" | "#ffffff" {
+  const clean = hex.replace(/^#/, "");
+  if (clean.length !== 6) return "#ffffff";
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return "#ffffff";
+  const lin = (c: number) => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4));
+  const lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  return lum > 0.36 ? "#111216" : "#ffffff";
+}
+
 export async function extractAlbumAccent(coverDataUrl: string): Promise<AlbumAccent | null> {
   if (!coverDataUrl) return null;
 

@@ -1,6 +1,32 @@
-export type SoundMode = "thock" | "topre" | "tap" | "zen" | "synth" | "mute";
+import {
+  clearSoundPackFromDb,
+  computeAutoGainComp,
+  decodeStoredSoundPack,
+  loadSoundPackFromDb,
+  parseImportedSoundPackFiles,
+  saveSoundPackToDb,
+  type DecodedSoundPack,
+  type SampleSlice,
+  type SoundPackSummary,
+  type StoredSoundPack,
+} from "./mechvibesPack";
+import { BUILTIN_SAMPLE_MANIFESTS, type BuiltinSamplePresetId } from "./builtinPacks";
+
+export type SoundMode =
+  | "thock"
+  | "topre"
+  | "panda"
+  | "creamy"
+  | "zen"
+  | "synth"
+  | "pack"
+  | "mute";
 export type KeyKind = "char" | "enter" | "space" | "backspace";
 export type AmbienceMode = "off" | "rain" | "vinyl" | "lofi";
+
+export function isBuiltinSamplePreset(mode: SoundMode): mode is BuiltinSamplePresetId {
+  return mode === "thock" || mode === "topre" || mode === "panda" || mode === "creamy";
+}
 
 /**
  * 经典深夜 Lo-Fi 爵士和弦进行（Dm9 -> G13 -> Cmaj9 -> Am9）
@@ -40,11 +66,35 @@ const JAZZ_PROGRESSION: JazzChord[] = [
   },
 ];
 
+const ROUND_ROBIN_SLOTS = 8;
+/** 预建 7 通道固定声像母线池（零每键节点分配，400 KPM 零 WebAudio GC 抖动） */
+const PAN_ZONES = [-0.4, -0.22, -0.08, 0.0, 0.1, 0.25, 0.4] as const;
+
 class KeyAudioEngine {
   private ctx: AudioContext | null = null;
-  private noiseBuffer: AudioBuffer | null = null;
+  /** 8 槽有机微观差异冲激样本池（非重复 Round-Robin，彻底消除机关枪重复感） */
+  private impulsePool: AudioBuffer[] = [];
   private pinkNoiseBuffer: AudioBuffer | null = null;
+  /** 共享工作室总线：柔和去刺高频架 + 48ms 立体声近场桌面反射混响 + 柔压缩限幅 */
+  private keyBusInput: GainNode | null = null;
+  private panBusPool: StereoPannerNode[] = [];
   private lastPlayMs = 0;
+  private lastRrIdx = -1;
+  private lastSampleDownIdx = -1;
+  private lastSampleUpIdx = -1;
+
+  // 拟真物理特性开关
+  private keyUpEnabled = true;
+  private spatialEnabled = true;
+
+  // 内置 4 套 MIT 开源真实机械键盘录音精灵（按需懒加载 + 零重复解码缓存）
+  private builtinPacks = new Map<BuiltinSamplePresetId, DecodedSoundPack>();
+  private builtinLoading = new Map<BuiltinSamplePresetId, Promise<DecodedSoundPack | null>>();
+
+  // 用户导入的 Mechvibes 真实录音采样包
+  private storedPack: StoredSoundPack | null = null;
+  private decodedPack: DecodedSoundPack | null = null;
+  private packDecodePromise: Promise<void> | null = null;
 
   // Lo-Fi 爵士和弦推进状态
   private chordIndex = 0;
@@ -57,6 +107,128 @@ class KeyAudioEngine {
   private ambienceTimer: number | null = null;
   private idleSuspendTimer: number | null = null;
   private lofiStep = 0;
+
+  public setKeyUpEnabled(enabled: boolean) {
+    this.keyUpEnabled = enabled;
+  }
+
+  public setSpatialEnabled(enabled: boolean) {
+    this.spatialEnabled = enabled;
+  }
+
+  public getPackSummary(): SoundPackSummary | null {
+    const p = this.decodedPack ?? this.storedPack;
+    if (!p) return null;
+    const hasNativeUp =
+      p.up.chars.length > 0 ||
+      p.up.space.length > 0 ||
+      p.up.enter.length > 0 ||
+      p.up.backspace.length > 0;
+    return {
+      id: p.id,
+      name: p.name,
+      sampleCount: p.sampleCount,
+      hasNativeUp,
+    };
+  }
+
+  public hasCustomPack(): boolean {
+    return this.decodedPack !== null || this.storedPack !== null;
+  }
+
+  /** 按需预热指定内置真实录音轴体（首次仅 ~17~117 KB OGG 一次解码，常驻内存复用） */
+  public async preloadBuiltinPreset(id: BuiltinSamplePresetId): Promise<boolean> {
+    if (this.builtinPacks.has(id)) return true;
+    const existing = this.builtinLoading.get(id);
+    if (existing) {
+      return (await existing) !== null;
+    }
+    const ctx = this.ensureContext();
+    if (!ctx) return false;
+    const manifest = BUILTIN_SAMPLE_MANIFESTS[id];
+    const task = (async (): Promise<DecodedSoundPack | null> => {
+      try {
+        const res = await fetch(manifest.url);
+        if (!res.ok) return null;
+        const arr = await res.arrayBuffer();
+        const audioBuf = await ctx.decodeAudioData(arr);
+        const sampleCount =
+          manifest.down.chars.length +
+          manifest.down.space.length +
+          manifest.down.enter.length +
+          manifest.down.backspace.length;
+        const decoded: DecodedSoundPack = {
+          id: manifest.id,
+          name: manifest.name,
+          sampleCount,
+          gainComp: computeAutoGainComp([audioBuf]) * manifest.gainBias,
+          buffers: [audioBuf],
+          down: manifest.down,
+          up: manifest.up,
+        };
+        this.builtinPacks.set(id, decoded);
+        return decoded;
+      } catch {
+        return null;
+      } finally {
+        this.builtinLoading.delete(id);
+      }
+    })();
+    this.builtinLoading.set(id, task);
+    return (await task) !== null;
+  }
+
+  /** 启动时静默从 IndexedDB 恢复用户导入的真实录音音效包 */
+  public async initSavedPack(): Promise<SoundPackSummary | null> {
+    const stored = await loadSoundPackFromDb();
+    if (!stored) return null;
+    this.storedPack = stored;
+    const ctx = this.ensureContext();
+    if (ctx) {
+      await this.ensurePackDecoded(ctx);
+    }
+    return this.getPackSummary();
+  }
+
+  /** 导入 Mechvibes 音效包文件夹或散装真实录音样本，校验解码并持久化至 IndexedDB */
+  public async importSoundPack(files: FileList | File[]): Promise<SoundPackSummary> {
+    const stored = await parseImportedSoundPackFiles(files);
+    const ctx = this.ensureContext();
+    if (!ctx) throw new Error("音频上下文不可用");
+    const decoded = await decodeStoredSoundPack(ctx, stored);
+    this.storedPack = stored;
+    this.decodedPack = decoded;
+    this.packDecodePromise = null;
+    await saveSoundPackToDb(stored);
+    return this.getPackSummary()!;
+  }
+
+  public async clearCustomPack(): Promise<void> {
+    this.storedPack = null;
+    this.decodedPack = null;
+    this.packDecodePromise = null;
+    await clearSoundPackFromDb();
+  }
+
+  private async ensurePackDecoded(ctx: AudioContext): Promise<void> {
+    if (this.decodedPack || !this.storedPack) return;
+    if (!this.packDecodePromise) {
+      const target = this.storedPack;
+      this.packDecodePromise = decodeStoredSoundPack(ctx, target)
+        .then((dec) => {
+          if (this.storedPack?.id === target.id) {
+            this.decodedPack = dec;
+          }
+        })
+        .catch(() => {
+          // ignore decode error
+        })
+        .finally(() => {
+          this.packDecodePromise = null;
+        });
+    }
+    await this.packDecodePromise;
+  }
 
   private scheduleIdleSuspend() {
     if (this.idleSuspendTimer !== null) {
@@ -72,6 +244,60 @@ class KeyAudioEngine {
     }, 20000);
   }
 
+  /** 生成 48ms 立体声近场桌面早期反射脉冲响应（赋予干瘪耳机声音真实的物理木桌空间感） */
+  private createNearFieldRoomIr(ctx: AudioContext): AudioBuffer {
+    const sr = ctx.sampleRate;
+    const len = Math.floor(sr * 0.048);
+    const buf = ctx.createBuffer(2, len, sr);
+    const taps = [
+      { ms: 2.2, l: 0.42, r: 0.34 },
+      { ms: 5.8, l: 0.28, r: 0.36 },
+      { ms: 11.4, l: 0.22, r: 0.18 },
+      { ms: 18.6, l: 0.14, r: 0.17 },
+      { ms: 27.5, l: 0.08, r: 0.09 },
+    ];
+    for (let ch = 0; ch < 2; ch++) {
+      const out = buf.getChannelData(ch);
+      let lp = 0;
+      for (let i = 0; i < len; i++) {
+        const decay = Math.pow(1 - i / len, 3.4);
+        const raw = (Math.random() * 2 - 1) * 0.14 * decay;
+        lp = lp * 0.62 + raw * 0.38;
+        out[i] = lp;
+      }
+      for (const tap of taps) {
+        const idx = Math.min(len - 1, Math.floor((tap.ms / 1000) * sr));
+        out[idx] += ch === 0 ? tap.l : tap.r;
+      }
+    }
+    return buf;
+  }
+
+  /** 生成 8 槽有机差异冲激缓冲（不同微观谐波颗粒度，杜绝连续按键听出机械重复） */
+  private buildImpulsePool(ctx: AudioContext): AudioBuffer[] {
+    const sr = ctx.sampleRate;
+    const length = Math.floor(sr * 0.036);
+    const pool: AudioBuffer[] = [];
+    for (let slot = 0; slot < ROUND_ROBIN_SLOTS; slot++) {
+      const buf = ctx.createBuffer(1, length, sr);
+      const data = buf.getChannelData(0);
+      const exponent = 2.5 + (slot % 4) * 0.28;
+      const smooth = 0.22 + (slot % 3) * 0.12;
+      let prev = 0;
+      for (let i = 0; i < length; i++) {
+        const t = i / length;
+        // 极短 0.6ms 微软起音避免数字爆音 + 有机衰减包络
+        const attack = i < 24 ? i / 24 : 1;
+        const decay = Math.pow(1 - t, exponent);
+        const white = Math.random() * 2 - 1;
+        prev = prev * smooth + white * (1 - smooth);
+        data[i] = prev * attack * decay;
+      }
+      pool.push(buf);
+    }
+    return pool;
+  }
+
   private ensureContext(): AudioContext | null {
     if (typeof window === "undefined") return null;
     if (!this.ctx) {
@@ -79,22 +305,63 @@ class KeyAudioEngine {
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!Ctor) return null;
-      this.ctx = new Ctor();
+      this.ctx = new Ctor({ latencyHint: "interactive" });
     }
     if (this.ctx.state === "suspended") {
       void this.ctx.resume();
     }
-    if (!this.noiseBuffer && this.ctx) {
-      const sr = this.ctx.sampleRate;
-      const length = Math.floor(sr * 0.04);
-      const buf = this.ctx.createBuffer(1, length, sr);
-      const data = buf.getChannelData(0);
-      for (let i = 0; i < length; i++) {
-        const decay = Math.pow(1 - i / length, 2.6);
-        data[i] = (Math.random() * 2 - 1) * decay;
+    if (!this.keyBusInput && this.ctx) {
+      const ctx = this.ctx;
+      const input = ctx.createGain();
+
+      // 1. 护耳柔化高架均衡（微压 6.2kHz 以上尖刺毛刺，保留柔和木质/PBT 细节）
+      const deHarsh = ctx.createBiquadFilter();
+      deHarsh.type = "highshelf";
+      deHarsh.frequency.setValueAtTime(6200, ctx.currentTime);
+      deHarsh.gain.setValueAtTime(-3.2, ctx.currentTime);
+
+      // 2. 工作室柔压缩限幅总线（400 KPM 连击叠音丝滑融合绝不削波炸耳）
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.setValueAtTime(-14, ctx.currentTime);
+      comp.knee.setValueAtTime(14, ctx.currentTime);
+      comp.ratio.setValueAtTime(4, ctx.currentTime);
+      comp.attack.setValueAtTime(0.002, ctx.currentTime);
+      comp.release.setValueAtTime(0.075, ctx.currentTime);
+
+      // 3. 干湿并行：86% 清晰近场干声 + 14% 立体声木桌早期反射
+      const dryGain = ctx.createGain();
+      dryGain.gain.setValueAtTime(0.86, ctx.currentTime);
+
+      const convolver = ctx.createConvolver();
+      convolver.buffer = this.createNearFieldRoomIr(ctx);
+      const wetGain = ctx.createGain();
+      wetGain.gain.setValueAtTime(0.16, ctx.currentTime);
+
+      input.connect(deHarsh);
+      deHarsh.connect(dryGain);
+      deHarsh.connect(convolver);
+      convolver.connect(wetGain);
+
+      dryGain.connect(comp);
+      wetGain.connect(comp);
+      comp.connect(ctx.destination);
+
+      this.keyBusInput = input;
+
+      if (typeof ctx.createStereoPanner === "function") {
+        this.panBusPool = PAN_ZONES.map((z) => {
+          const p = ctx.createStereoPanner();
+          p.pan.setValueAtTime(z, ctx.currentTime);
+          p.connect(input);
+          return p;
+        });
       }
-      this.noiseBuffer = buf;
     }
+
+    if (this.impulsePool.length === 0 && this.ctx) {
+      this.impulsePool = this.buildImpulsePool(this.ctx);
+    }
+
     if (!this.pinkNoiseBuffer && this.ctx) {
       // 生成 3 秒无缝粉红噪音循环缓冲，用于柔和细雨与模拟磁带底噪
       const sr = this.ctx.sampleRate;
@@ -121,7 +388,41 @@ class KeyAudioEngine {
       }
       this.pinkNoiseBuffer = buf;
     }
+
+    if (this.storedPack && !this.decodedPack && this.ctx) {
+      void this.ensurePackDecoded(this.ctx);
+    }
+
     return this.ctx;
+  }
+
+  private pickImpulse(): AudioBuffer | null {
+    const n = this.impulsePool.length;
+    if (n === 0) return null;
+    let idx = Math.floor(Math.random() * n);
+    if (idx === this.lastRrIdx && n > 1) {
+      idx = (idx + 1 + Math.floor(Math.random() * (n - 1))) % n;
+    }
+    this.lastRrIdx = idx;
+    return this.impulsePool[idx];
+  }
+
+  /** 零分配路由到预建 7 通道空间声像母线（连入工作室柔压缩+近场混响总线） */
+  private createVoiceOut(ctx: AudioContext, pan: number): AudioNode {
+    const dest = this.keyBusInput ?? ctx.destination;
+    if (!this.spatialEnabled || this.panBusPool.length === 0) {
+      return dest;
+    }
+    let bestIdx = 3;
+    let bestDiff = Infinity;
+    for (let i = 0; i < PAN_ZONES.length; i++) {
+      const d = Math.abs(PAN_ZONES[i] - pan);
+      if (d < bestDiff) {
+        bestDiff = d;
+        bestIdx = i;
+      }
+    }
+    return this.panBusPool[bestIdx];
   }
 
   public getCurrentChordName(): string {
@@ -134,13 +435,14 @@ class KeyAudioEngine {
     const delta = this.lastPlayMs > 0 ? nowMs - this.lastPlayMs : 300;
     this.lastPlayMs = nowMs;
 
-    const speed = Math.min(1, Math.max(0, (300 - delta) / 225));
-    const bright = 0.9 + speed * 0.24;
-    const fatigueGain = 1.0 - speed * 0.22;
+    const speed = Math.min(1, Math.max(0, (280 - delta) / 210));
+    const bright = 0.92 + speed * 0.18;
+    const fatigueGain = 1.0 - speed * 0.2;
     return { bright, fatigueGain };
   }
 
-  public play(kind: KeyKind, mode: SoundMode, volume: number, combo: number) {
+  /** 按下触底音（Downstroke） */
+  public play(kind: KeyKind, mode: SoundMode, volume: number, combo: number, pan = 0) {
     if (mode === "mute" || volume <= 0.01) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
@@ -148,224 +450,464 @@ class KeyAudioEngine {
     const now = ctx.currentTime;
     const { bright, fatigueGain } = this.computeVelocityDynamics();
     const gainScale = Math.min(1, Math.max(0.05, volume)) * fatigueGain;
+    const out = this.createVoiceOut(ctx, pan);
 
     switch (mode) {
+      case "pack":
+        if (!this.playSliceFromPack(ctx, out, now, this.decodedPack, kind, "down", gainScale, 0.032)) {
+          this.playModalThockDown(ctx, out, now, kind, gainScale, bright);
+        }
+        break;
       case "thock":
-        this.playThock(ctx, now, kind, gainScale, bright);
-        break;
       case "topre":
-        this.playTopre(ctx, now, kind, gainScale, bright);
+      case "panda":
+      case "creamy": {
+        const pack = this.builtinPacks.get(mode);
+        if (!pack) {
+          void this.preloadBuiltinPreset(mode);
+          if (mode === "topre") {
+            this.playModalTopreDown(ctx, out, now, kind, gainScale, bright);
+          } else if (mode === "panda") {
+            this.playModalTypewriterDown(ctx, out, now, kind, gainScale, bright);
+          } else {
+            this.playModalThockDown(ctx, out, now, kind, gainScale, bright);
+          }
+        } else {
+          this.playSliceFromPack(ctx, out, now, pack, kind, "down", gainScale, 0.024);
+        }
         break;
-      case "tap":
-        this.playTypewriter(ctx, now, kind, gainScale, bright);
-        break;
+      }
       case "zen":
-        this.playZenWoodblock(ctx, now, kind, gainScale, bright);
+        this.playZenWoodblockDown(ctx, out, now, kind, gainScale, bright);
         break;
       case "synth":
-        this.playLoFiJazzRhodes(ctx, now, kind, gainScale, combo, bright);
+        this.playLoFiJazzRhodes(ctx, out, now, kind, gainScale, combo, bright);
         break;
     }
 
     if (combo > 0 && combo % 50 === 0 && kind !== "backspace") {
-      this.playMilestoneChime(ctx, now + 0.018, gainScale * 0.46);
+      this.playMilestoneChime(ctx, now + 0.018, gainScale * 0.36);
     }
     this.scheduleIdleSuspend();
   }
 
-  /** 客制化 POM + 铝壳麻将轴 */
-  private playThock(ctx: AudioContext, now: number, kind: KeyKind, vol: number, bright: number) {
-    const jitter = (0.95 + Math.random() * 0.1) * bright;
+  /** 松手回弹音（Upstroke — 真实双程轴体顶壳回弹） */
+  public playRelease(kind: KeyKind, mode: SoundMode, volume: number, pan = 0) {
+    if (!this.keyUpEnabled || mode === "mute" || volume <= 0.01) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
 
-    if (this.noiseBuffer) {
-      const src = ctx.createBufferSource();
-      src.buffer = this.noiseBuffer;
-      const filter = ctx.createBiquadFilter();
-      filter.type = "bandpass";
-      filter.frequency.setValueAtTime(
-        (kind === "space" ? 1050 : kind === "backspace" ? 860 : 1640) * jitter,
-        now
-      );
-      filter.Q.setValueAtTime(2.1, now);
-      const gain = ctx.createGain();
-      gain.gain.setValueAtTime(vol * (kind === "enter" ? 0.56 : 0.43), now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.025);
-      src.connect(filter);
-      filter.connect(gain);
-      gain.connect(ctx.destination);
-      src.start(now);
+    const now = ctx.currentTime;
+    const gainScale = Math.min(1, Math.max(0.04, volume));
+    const out = this.createVoiceOut(ctx, pan);
+
+    switch (mode) {
+      case "pack":
+        if (!this.playSliceFromPack(ctx, out, now, this.decodedPack, kind, "up", gainScale * 0.65, 0.032)) {
+          this.playModalThockUp(ctx, out, now, kind, gainScale * 0.56);
+        }
+        break;
+      case "thock":
+      case "topre":
+      case "panda":
+      case "creamy": {
+        const pack = this.builtinPacks.get(mode);
+        const upVol = mode === "panda" ? gainScale * 0.72 : gainScale * 0.76;
+        if (
+          !pack ||
+          !this.playSliceFromPack(ctx, out, now, pack, kind, "up", upVol, 0.024)
+        ) {
+          // Creamy 等单程录音自动补齐极轻匹配 PBT 顶壳回弹，保证全线双程触感一致
+          if (mode === "topre") {
+            this.playModalTopreUp(ctx, out, now, kind, gainScale * 0.7);
+          } else {
+            this.playModalThockUp(ctx, out, now, kind, gainScale * 0.5);
+          }
+        }
+        break;
+      }
+      case "zen":
+        this.playZenWoodblockUp(ctx, out, now, gainScale);
+        break;
+      case "synth":
+        this.playRhodesDamperUp(ctx, out, now, gainScale);
+        break;
     }
-
-    const osc = ctx.createOscillator();
-    osc.type = "sine";
-    const baseFreq =
-      kind === "space" ? 108 : kind === "enter" ? 120 : kind === "backspace" ? 88 : 144;
-    osc.frequency.setValueAtTime(baseFreq * (0.96 + Math.random() * 0.08), now);
-    osc.frequency.exponentialRampToValueAtTime(48, now + 0.048);
-
-    const bodyGain = ctx.createGain();
-    bodyGain.gain.setValueAtTime(vol * (kind === "space" || kind === "enter" ? 0.68 : 0.5), now);
-    bodyGain.gain.exponentialRampToValueAtTime(0.001, now + 0.052);
-    osc.connect(bodyGain);
-    bodyGain.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.058);
-
-    if (kind === "enter") {
-      const tick = ctx.createOscillator();
-      tick.type = "triangle";
-      tick.frequency.setValueAtTime(360, now + 0.024);
-      tick.frequency.exponentialRampToValueAtTime(195, now + 0.052);
-      const tg = ctx.createGain();
-      tg.gain.setValueAtTime(vol * 0.24, now + 0.024);
-      tg.gain.exponentialRampToValueAtTime(0.001, now + 0.056);
-      tick.connect(tg);
-      tg.connect(ctx.destination);
-      tick.start(now + 0.024);
-      tick.stop(now + 0.06);
-    }
+    this.scheduleIdleSuspend();
   }
 
-  /** 静电容 Topre 软糯胶碗雨滴感（8 小时最护耳耐听） */
-  private playTopre(ctx: AudioContext, now: number, kind: KeyKind, vol: number, bright: number) {
-    const jitter = (0.96 + Math.random() * 0.08) * bright;
-
-    if (this.noiseBuffer) {
-      const src = ctx.createBufferSource();
-      src.buffer = this.noiseBuffer;
-      const lp = ctx.createBiquadFilter();
-      lp.type = "lowpass";
-      lp.frequency.setValueAtTime((kind === "space" ? 680 : 940) * jitter, now);
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(vol * 0.34, now);
-      g.gain.exponentialRampToValueAtTime(0.001, now + 0.032);
-      src.connect(lp);
-      lp.connect(g);
-      g.connect(ctx.destination);
-      src.start(now);
-    }
-
-    const osc = ctx.createOscillator();
-    osc.type = "sine";
-    const f0 = kind === "space" ? 132 : kind === "enter" ? 156 : kind === "backspace" ? 115 : 185;
-    osc.frequency.setValueAtTime(f0 * jitter, now);
-    osc.frequency.exponentialRampToValueAtTime(68, now + 0.055);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(vol * 0.44, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
-    osc.connect(g);
-    g.connect(ctx.destination);
-    osc.start(now);
-    osc.stop(now + 0.065);
-  }
-
-  /** 老式机械打字机 + 回车清脆金属叮咚回位铃 */
-  private playTypewriter(
+  /** 播放真实录音采样切片（内置 4 套 MIT 轴体与用户自定义 Mechvibes 包共用：非重复 Round-Robin + 拟真微音高漂移 + 柔淡出防爆音） */
+  private playSliceFromPack(
     ctx: AudioContext,
+    out: AudioNode,
+    now: number,
+    pack: DecodedSoundPack | null,
+    kind: KeyKind,
+    phase: "down" | "up",
+    vol: number,
+    pitchSpread: number
+  ): boolean {
+    if (!pack || pack.buffers.length === 0) return false;
+
+    const group = phase === "up" ? pack.up : pack.down;
+    let pool: SampleSlice[] =
+      kind === "space"
+        ? group.space
+        : kind === "enter"
+          ? group.enter
+          : kind === "backspace"
+            ? group.backspace
+            : group.chars;
+
+    if (pool.length === 0) {
+      pool = group.chars;
+    }
+    if (pool.length === 0) return false;
+
+    const prevIdx = phase === "up" ? this.lastSampleUpIdx : this.lastSampleDownIdx;
+    let pickIdx = Math.floor(Math.random() * pool.length);
+    if (pool.length > 1 && pickIdx === prevIdx) {
+      pickIdx = (pickIdx + 1) % pool.length;
+    }
+    if (phase === "up") {
+      this.lastSampleUpIdx = pickIdx;
+    } else {
+      this.lastSampleDownIdx = pickIdx;
+    }
+
+    const slice = pool[pickIdx];
+    const buf = pack.buffers[slice.bufferIdx];
+    if (!buf) return false;
+
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    // Klack 同款人性化微音高浮动，消除高频打字时的机械重复感
+    src.playbackRate.setValueAtTime(1 - pitchSpread + Math.random() * pitchSpread * 2, now);
+
+    const g = ctx.createGain();
+    const microGain = 0.93 + Math.random() * 0.14;
+    const peakGain = Math.min(1.65, vol * 1.05 * pack.gainComp * microGain);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(peakGain, now + 0.0015);
+
+    const maxDur = Math.max(0.02, buf.duration - slice.offsetSec);
+    const playDur = slice.durationSec ? Math.min(maxDur, slice.durationSec) : maxDur;
+    const fadeStart = Math.max(now + 0.008, now + playDur - 0.01);
+    g.gain.setValueAtTime(peakGain, fadeStart);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + playDur);
+
+    src.connect(g);
+    g.connect(out);
+    src.start(now, slice.offsetSec, playDur);
+    return true;
+  }
+
+  /** 并联多峰腔体模态共振辅助器（模拟 PBT 键帽 + 铝定位板 + 空腔反射的真实声学结构） */
+  private triggerModalCluster(
+    ctx: AudioContext,
+    out: AudioNode,
+    now: number,
+    impulse: AudioBuffer,
+    modes: { freq: number; q: number; gain: number; decay: number }[],
+    pitchScale: number
+  ) {
+    const src = ctx.createBufferSource();
+    src.buffer = impulse;
+    src.playbackRate.setValueAtTime(0.95 + Math.random() * 0.1, now);
+
+    for (const m of modes) {
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.setValueAtTime(m.freq * pitchScale, now);
+      bp.Q.setValueAtTime(m.q, now);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(m.gain, now);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + m.decay);
+
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(out);
+    }
+
+    src.start(now);
+  }
+
+  /**
+   * 1. 客制化 POM 麻将轴（Creamy Marble Thock — 三峰腔体模态建模，告别电子底鼓感）
+   */
+  private playModalThockDown(
+    ctx: AudioContext,
+    out: AudioNode,
     now: number,
     kind: KeyKind,
     vol: number,
     bright: number
   ) {
-    const jitter = (0.94 + Math.random() * 0.12) * bright;
+    const impulse = this.pickImpulse();
+    const jitter = (0.95 + Math.random() * 0.1) * bright;
+    const isSpace = kind === "space";
+    const isBig = kind === "enter" || kind === "backspace";
+    const pitchBase = isSpace ? 0.72 : isBig ? 0.86 : 1.0;
 
-    if (this.noiseBuffer) {
-      const src = ctx.createBufferSource();
-      src.buffer = this.noiseBuffer;
-      const hp = ctx.createBiquadFilter();
-      hp.type = "bandpass";
-      hp.frequency.setValueAtTime((kind === "space" ? 2050 : 3300) * jitter, now);
-      hp.Q.setValueAtTime(3.1, now);
-      const g = ctx.createGain();
-      g.gain.setValueAtTime(vol * 0.5, now);
-      g.gain.exponentialRampToValueAtTime(0.001, now + 0.018);
-      src.connect(hp);
-      hp.connect(g);
-      g.connect(ctx.destination);
-      src.start(now);
+    if (impulse) {
+      // 3 组真实客制化模态峰：空腔低暖峰 + POM 麻将中频主峰 + 触底微脆瞬态
+      this.triggerModalCluster(
+        ctx,
+        out,
+        now,
+        impulse,
+        [
+          { freq: 310 * pitchBase, q: 2.8, gain: vol * (isSpace ? 1.05 : 0.78), decay: 0.032 },
+          { freq: 860 * pitchBase, q: 4.2, gain: vol * 0.92, decay: 0.022 },
+          { freq: 2350 * pitchBase, q: 2.6, gain: vol * 0.42, decay: 0.011 },
+        ],
+        jitter
+      );
     }
 
-    const strike = ctx.createOscillator();
-    strike.type = "square";
-    strike.frequency.setValueAtTime((kind === "backspace" ? 410 : 820) * jitter, now);
-    strike.frequency.exponentialRampToValueAtTime(220, now + 0.016);
-    const sg = ctx.createGain();
-    sg.gain.setValueAtTime(vol * 0.13, now);
-    sg.gain.exponentialRampToValueAtTime(0.001, now + 0.018);
-    strike.connect(sg);
-    sg.connect(ctx.destination);
-    strike.start(now);
-    strike.stop(now + 0.02);
+    // 极短极克制的木质/PBT 壳体共振微冲量（绝非电子低音炮正弦扫频）
+    const body = ctx.createOscillator();
+    body.type = "triangle";
+    const f0 = (isSpace ? 148 : isBig ? 175 : 210) * jitter;
+    body.frequency.setValueAtTime(f0, now);
+    body.frequency.exponentialRampToValueAtTime(f0 * 0.62, now + 0.018);
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.setValueAtTime(420, now);
+
+    const bg = ctx.createGain();
+    bg.gain.setValueAtTime(vol * (isSpace ? 0.34 : 0.22), now);
+    bg.gain.exponentialRampToValueAtTime(0.0008, now + 0.024);
+
+    body.connect(lp);
+    lp.connect(bg);
+    bg.connect(out);
+    body.start(now);
+    body.stop(now + 0.028);
+  }
+
+  private playModalThockUp(
+    ctx: AudioContext,
+    out: AudioNode,
+    now: number,
+    kind: KeyKind,
+    vol: number
+  ) {
+    const impulse = this.pickImpulse();
+    if (!impulse) return;
+    const jitter = 0.95 + Math.random() * 0.1;
+    const pitchBase = kind === "space" ? 0.84 : kind === "enter" ? 0.92 : 1.0;
+
+    // 顶壳回弹：更轻盈、频点上移 ~1.35x、干脆短促
+    this.triggerModalCluster(
+      ctx,
+      out,
+      now,
+      impulse,
+      [
+        { freq: 520 * pitchBase, q: 3.0, gain: vol * 0.28, decay: 0.016 },
+        { freq: 1480 * pitchBase, q: 3.8, gain: vol * 0.42, decay: 0.012 },
+        { freq: 3100 * pitchBase, q: 2.4, gain: vol * 0.22, decay: 0.008 },
+      ],
+      jitter
+    );
+  }
+
+  /**
+   * 2. 静电容 Topre（丝滑胶碗雨滴感 — 8 小时护耳耐听）
+   */
+  private playModalTopreDown(
+    ctx: AudioContext,
+    out: AudioNode,
+    now: number,
+    kind: KeyKind,
+    vol: number,
+    bright: number
+  ) {
+    const impulse = this.pickImpulse();
+    const jitter = (0.96 + Math.random() * 0.08) * bright;
+    const pitchBase = kind === "space" ? 0.78 : kind === "backspace" ? 0.88 : 1.0;
+
+    if (impulse) {
+      this.triggerModalCluster(
+        ctx,
+        out,
+        now,
+        impulse,
+        [
+          { freq: 245 * pitchBase, q: 2.0, gain: vol * 0.82, decay: 0.034 },
+          { freq: 590 * pitchBase, q: 2.6, gain: vol * 0.68, decay: 0.025 },
+          { freq: 1280 * pitchBase, q: 1.9, gain: vol * 0.24, decay: 0.014 },
+        ],
+        jitter
+      );
+    }
+
+    const dome = ctx.createOscillator();
+    dome.type = "sine";
+    const f0 = (kind === "space" ? 138 : 182) * jitter;
+    dome.frequency.setValueAtTime(f0, now);
+    dome.frequency.exponentialRampToValueAtTime(f0 * 0.54, now + 0.026);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(vol * 0.2, now);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + 0.03);
+    dome.connect(g);
+    g.connect(out);
+    dome.start(now);
+    dome.stop(now + 0.034);
+  }
+
+  private playModalTopreUp(
+    ctx: AudioContext,
+    out: AudioNode,
+    now: number,
+    kind: KeyKind,
+    vol: number
+  ) {
+    const impulse = this.pickImpulse();
+    if (!impulse) return;
+    const jitter = 0.96 + Math.random() * 0.08;
+    const pitchBase = kind === "space" ? 0.85 : 1.0;
+
+    // 胶碗柔和回弹噗声
+    this.triggerModalCluster(
+      ctx,
+      out,
+      now,
+      impulse,
+      [
+        { freq: 420 * pitchBase, q: 2.2, gain: vol * 0.24, decay: 0.018 },
+        { freq: 1020 * pitchBase, q: 2.6, gain: vol * 0.3, decay: 0.013 },
+      ],
+      jitter
+    );
+  }
+
+  /**
+   * 3. 复古机械打字机（金属撞针 + 铸铁机壳 + 温润回车回位铃）
+   */
+  private playModalTypewriterDown(
+    ctx: AudioContext,
+    out: AudioNode,
+    now: number,
+    kind: KeyKind,
+    vol: number,
+    bright: number
+  ) {
+    const impulse = this.pickImpulse();
+    const jitter = (0.94 + Math.random() * 0.12) * bright;
+    const pitchBase = kind === "space" ? 0.78 : 1.0;
+
+    if (impulse) {
+      this.triggerModalCluster(
+        ctx,
+        out,
+        now,
+        impulse,
+        [
+          { freq: 440 * pitchBase, q: 3.2, gain: vol * 0.52, decay: 0.024 },
+          { freq: 1620 * pitchBase, q: 4.6, gain: vol * 0.72, decay: 0.016 },
+          { freq: 3650 * pitchBase, q: 3.4, gain: vol * 0.56, decay: 0.01 },
+        ],
+        jitter
+      );
+    }
 
     if (kind === "enter") {
+      // 经典温润双泛音金属铃（带轻柔起音避免数字刺耳）
       [2093.0, 4186.0].forEach((freq, i) => {
         const bell = ctx.createOscillator();
         bell.type = "sine";
-        bell.frequency.setValueAtTime(freq, now + 0.012);
+        bell.frequency.setValueAtTime(freq, now + 0.014);
         const bg = ctx.createGain();
-        bg.gain.setValueAtTime(vol * (i === 0 ? 0.24 : 0.08), now + 0.012);
-        bg.gain.exponentialRampToValueAtTime(0.0008, now + (i === 0 ? 0.38 : 0.16));
+        bg.gain.setValueAtTime(0.0008, now + 0.014);
+        bg.gain.linearRampToValueAtTime(vol * (i === 0 ? 0.18 : 0.055), now + 0.019);
+        bg.gain.exponentialRampToValueAtTime(0.0008, now + (i === 0 ? 0.36 : 0.15));
         bell.connect(bg);
-        bg.connect(ctx.destination);
-        bell.start(now + 0.012);
-        bell.stop(now + 0.4);
+        bg.connect(out);
+        bell.start(now + 0.014);
+        bell.stop(now + 0.38);
       });
     }
   }
 
-  /** 极简禅意木鱼（回车带悠远空灵小钵泛音） */
-  private playZenWoodblock(
+  /**
+   * 4. 极简禅意木鱼（空腔樟木双模 + 绒槌柔软起音 + 回车空灵小钵）
+   */
+  private playZenWoodblockDown(
     ctx: AudioContext,
+    out: AudioNode,
     now: number,
     kind: KeyKind,
     vol: number,
     bright: number
   ) {
-    const jitter = (0.97 + Math.random() * 0.06) * (0.94 + (bright - 0.9) * 0.4);
+    const jitter = (0.97 + Math.random() * 0.06) * (0.95 + (bright - 0.92) * 0.35);
     const freq =
-      kind === "space" ? 430 : kind === "backspace" ? 360 : kind === "enter" ? 540 : 515;
+      kind === "space" ? 415 : kind === "backspace" ? 350 : kind === "enter" ? 520 : 495;
 
+    // 主木腔共鸣（3ms 绒槌起音，圆润绝不尖锐）
     const osc = ctx.createOscillator();
     osc.type = "sine";
     osc.frequency.setValueAtTime(freq * jitter, now);
-    osc.frequency.exponentialRampToValueAtTime(freq * 0.74 * jitter, now + 0.065);
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.78 * jitter, now + 0.062);
 
     const g = ctx.createGain();
-    g.gain.setValueAtTime(vol * 0.42, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(vol * 0.36, now + 0.003);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + 0.088);
     osc.connect(g);
-    g.connect(ctx.destination);
+    g.connect(out);
     osc.start(now);
-    osc.stop(now + 0.09);
+    osc.stop(now + 0.095);
 
     const over = ctx.createOscillator();
     over.type = "triangle";
-    over.frequency.setValueAtTime(freq * 2.1 * jitter, now);
+    over.frequency.setValueAtTime(freq * 1.98 * jitter, now);
     const og = ctx.createGain();
-    og.gain.setValueAtTime(vol * 0.11, now);
-    og.gain.exponentialRampToValueAtTime(0.001, now + 0.025);
+    og.gain.setValueAtTime(0.001, now);
+    og.gain.linearRampToValueAtTime(vol * 0.09, now + 0.002);
+    og.gain.exponentialRampToValueAtTime(0.0008, now + 0.028);
     over.connect(og);
-    og.connect(ctx.destination);
+    og.connect(out);
     over.start(now);
-    over.stop(now + 0.03);
+    over.stop(now + 0.034);
 
     if (kind === "enter") {
       const bowl = ctx.createOscillator();
       bowl.type = "sine";
-      bowl.frequency.setValueAtTime(1046.5, now + 0.01);
+      bowl.frequency.setValueAtTime(1046.5, now + 0.012);
       const bg = ctx.createGain();
-      bg.gain.setValueAtTime(vol * 0.16, now + 0.01);
-      bg.gain.exponentialRampToValueAtTime(0.0008, now + 0.46);
+      bg.gain.setValueAtTime(0.0008, now + 0.012);
+      bg.gain.linearRampToValueAtTime(vol * 0.14, now + 0.025);
+      bg.gain.exponentialRampToValueAtTime(0.0008, now + 0.48);
       bowl.connect(bg);
-      bg.connect(ctx.destination);
-      bowl.start(now + 0.01);
-      bowl.stop(now + 0.48);
+      bg.connect(out);
+      bowl.start(now + 0.012);
+      bowl.stop(now + 0.5);
     }
   }
 
-  /** 温暖 Rhodes 电钢琴音色基元 */
+  private playZenWoodblockUp(ctx: AudioContext, out: AudioNode, now: number, vol: number) {
+    const impulse = this.pickImpulse();
+    if (!impulse) return;
+    this.triggerModalCluster(
+      ctx,
+      out,
+      now,
+      impulse,
+      [{ freq: 640, q: 3.5, gain: vol * 0.12, decay: 0.014 }],
+      0.96 + Math.random() * 0.08
+    );
+  }
+
+  /** 温暖复古 Rhodes 电钢琴音色基元（微失谐双琴簧 + 轻微琴键毡垫触感） */
   private triggerRhodesTone(
     ctx: AudioContext,
+    out: AudioNode,
     startTime: number,
     freq: number,
     vol: number,
@@ -374,41 +916,51 @@ class KeyAudioEngine {
   ) {
     const lp = ctx.createBiquadFilter();
     lp.type = "lowpass";
-    lp.frequency.setValueAtTime(1450 * bright, startTime);
-    lp.frequency.exponentialRampToValueAtTime(360, startTime + duration);
+    lp.frequency.setValueAtTime(1550 * bright, startTime);
+    lp.frequency.exponentialRampToValueAtTime(340, startTime + duration);
 
     const g = ctx.createGain();
     g.gain.setValueAtTime(0.0008, startTime);
-    g.gain.linearRampToValueAtTime(vol, startTime + 0.008);
+    g.gain.linearRampToValueAtTime(vol, startTime + 0.007);
     g.gain.exponentialRampToValueAtTime(0.0008, startTime + duration);
 
-    // 基音正弦 + 极柔二次谐波三角波，模拟温暖电钢琴琴簧质感
     const fund = ctx.createOscillator();
     fund.type = "sine";
     fund.frequency.setValueAtTime(freq, startTime);
+
+    const chorus = ctx.createOscillator();
+    chorus.type = "sine";
+    chorus.frequency.setValueAtTime(freq * 1.003, startTime);
+    const chorusGain = ctx.createGain();
+    chorusGain.gain.setValueAtTime(0.35, startTime);
 
     const tine = ctx.createOscillator();
     tine.type = "triangle";
     tine.frequency.setValueAtTime(freq * 2, startTime);
     const tineGain = ctx.createGain();
-    tineGain.gain.setValueAtTime(0.18, startTime);
-    tineGain.gain.exponentialRampToValueAtTime(0.001, startTime + Math.min(0.07, duration * 0.4));
+    tineGain.gain.setValueAtTime(0.16, startTime);
+    tineGain.gain.exponentialRampToValueAtTime(0.001, startTime + Math.min(0.065, duration * 0.4));
 
     fund.connect(lp);
+    chorus.connect(chorusGain);
+    chorusGain.connect(lp);
     tine.connect(tineGain);
     tineGain.connect(lp);
     lp.connect(g);
-    g.connect(ctx.destination);
+    g.connect(out);
 
     fund.start(startTime);
+    chorus.start(startTime);
     tine.start(startTime);
     fund.stop(startTime + duration + 0.02);
+    chorus.stop(startTime + duration + 0.02);
     tine.stop(startTime + duration + 0.02);
   }
 
-  /** 生成式 Lo-Fi 爵士电钢琴和弦引擎（怎么敲都不会走音） */
+  /** 5. 生成式 Lo-Fi 爵士电钢琴和弦引擎 */
   private playLoFiJazzRhodes(
     ctx: AudioContext,
+    out: AudioNode,
     now: number,
     kind: KeyKind,
     vol: number,
@@ -416,28 +968,26 @@ class KeyAudioEngine {
     bright: number
   ) {
     if (kind === "backspace") {
-      // 柔和黑胶回拉闷击
       const osc = ctx.createOscillator();
       osc.type = "sine";
       osc.frequency.setValueAtTime(140, now);
-      osc.frequency.exponentialRampToValueAtTime(86, now + 0.065);
+      osc.frequency.exponentialRampToValueAtTime(86, now + 0.06);
       const g = ctx.createGain();
-      g.gain.setValueAtTime(vol * 0.2, now);
-      g.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+      g.gain.setValueAtTime(vol * 0.18, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
       osc.connect(g);
-      g.connect(ctx.destination);
+      g.connect(out);
       osc.start(now);
-      osc.stop(now + 0.075);
+      osc.stop(now + 0.07);
       return;
     }
 
     if (kind === "enter") {
-      // 换行自动推进到下一个爵士和弦并扫拨 3 音温暖琶音
       this.chordIndex = (this.chordIndex + 1) % JAZZ_PROGRESSION.length;
       const chord = JAZZ_PROGRESSION[this.chordIndex];
-      this.triggerRhodesTone(ctx, now, chord.bass, vol * 0.24, 0.34, bright);
+      this.triggerRhodesTone(ctx, out, now, chord.bass, vol * 0.22, 0.36, bright);
       chord.arp.forEach((f, idx) => {
-        this.triggerRhodesTone(ctx, now + idx * 0.026, f, vol * 0.16, 0.32, bright);
+        this.triggerRhodesTone(ctx, out, now + idx * 0.028, f, vol * 0.15, 0.34, bright);
       });
       return;
     }
@@ -445,18 +995,29 @@ class KeyAudioEngine {
     const chord = JAZZ_PROGRESSION[this.chordIndex];
 
     if (kind === "space") {
-      // 空格触发低音贝斯根音，形成词间律动托底
-      this.triggerRhodesTone(ctx, now, chord.bass, vol * 0.28, 0.24, 0.85);
+      this.triggerRhodesTone(ctx, out, now, chord.bass, vol * 0.26, 0.25, 0.86);
       return;
     }
 
-    // 字符键：按波形步进在当前和弦和谐音内游走，保持旋律流动性
     const pool = chord.notes;
     const span = pool.length - 1;
     const step = combo % (span * 2);
     const idx = step <= span ? step : span * 2 - step;
     const freq = pool[idx];
-    this.triggerRhodesTone(ctx, now, freq, vol * 0.21, 0.18, bright);
+    this.triggerRhodesTone(ctx, out, now, freq, vol * 0.2, 0.2, bright);
+  }
+
+  private playRhodesDamperUp(ctx: AudioContext, out: AudioNode, now: number, vol: number) {
+    const impulse = this.pickImpulse();
+    if (!impulse) return;
+    this.triggerModalCluster(
+      ctx,
+      out,
+      now,
+      impulse,
+      [{ freq: 380, q: 1.8, gain: vol * 0.11, decay: 0.015 }],
+      0.95 + Math.random() * 0.1
+    );
   }
 
   /**
@@ -503,7 +1064,6 @@ class KeyAudioEngine {
       src.start();
       this.ambienceSource = src;
     } else if (mode === "vinyl" && this.pinkNoiseBuffer) {
-      // 极轻磁带暖底噪 + 随机有机黑胶细微爆豆声
       const src = ctx.createBufferSource();
       src.buffer = this.pinkNoiseBuffer;
       src.loop = true;
@@ -522,11 +1082,12 @@ class KeyAudioEngine {
       this.ambienceSource = src;
 
       this.ambienceTimer = window.setInterval(() => {
-        if (!this.ctx || !this.ambienceMasterGain || !this.noiseBuffer) return;
-        if (Math.random() > 0.38) return;
+        if (!this.ctx || !this.ambienceMasterGain) return;
+        const imp = this.pickImpulse();
+        if (!imp || Math.random() > 0.38) return;
         const now = this.ctx.currentTime;
         const pop = this.ctx.createBufferSource();
-        pop.buffer = this.noiseBuffer;
+        pop.buffer = imp;
         const hp = this.ctx.createBiquadFilter();
         hp.type = "highpass";
         hp.frequency.setValueAtTime(2200 + Math.random() * 2400, now);
@@ -539,7 +1100,6 @@ class KeyAudioEngine {
         pop.start(now);
       }, 240);
     } else if (mode === "lofi") {
-      // 72 BPM 极简柔和 Lo-Fi 轻鼓（16分音符步进 ~208ms）+ 轻微暖底噪
       if (this.pinkNoiseBuffer) {
         const src = ctx.createBufferSource();
         src.buffer = this.pinkNoiseBuffer;
@@ -557,14 +1117,13 @@ class KeyAudioEngine {
       }
 
       this.lofiStep = 0;
-      const stepMs = Math.round((60000 / 72) / 4); // 72 BPM 16th note
+      const stepMs = Math.round(60000 / 72 / 4);
       this.ambienceTimer = window.setInterval(() => {
         if (!this.ctx || !this.ambienceMasterGain) return;
         const step = this.lofiStep % 16;
         this.lofiStep++;
         const now = this.ctx.currentTime;
 
-        // 柔和低音底鼓（第 0、7、10 拍）
         if (step === 0 || step === 7 || step === 10) {
           const kick = this.ctx.createOscillator();
           kick.type = "sine";
@@ -579,10 +1138,10 @@ class KeyAudioEngine {
           kick.stop(now + 0.16);
         }
 
-        // 柔和刷子军鼓（第 4、12 拍）
-        if ((step === 4 || step === 12) && this.noiseBuffer) {
+        const imp = this.pickImpulse();
+        if ((step === 4 || step === 12) && imp) {
           const sn = this.ctx.createBufferSource();
-          sn.buffer = this.noiseBuffer;
+          sn.buffer = imp;
           const bp = this.ctx.createBiquadFilter();
           bp.type = "bandpass";
           bp.frequency.setValueAtTime(1450, now);
@@ -596,10 +1155,9 @@ class KeyAudioEngine {
           sn.start(now);
         }
 
-        // 轻柔闭镲（偶数拍带微弱摇摆强弱）
-        if (step % 2 === 0 && this.noiseBuffer) {
+        if (step % 2 === 0 && imp) {
           const hh = this.ctx.createBufferSource();
-          hh.buffer = this.noiseBuffer;
+          hh.buffer = imp;
           const hp = this.ctx.createBiquadFilter();
           hp.type = "highpass";
           hp.frequency.setValueAtTime(5800, now);
@@ -678,7 +1236,7 @@ class KeyAudioEngine {
       osc.type = "sine";
       osc.frequency.setValueAtTime(freq, t);
       const g = ctx.createGain();
-      g.gain.setValueAtTime(vol * 0.26, t);
+      g.gain.setValueAtTime(vol * 0.24, t);
       g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
       osc.connect(g);
       g.connect(ctx.destination);
@@ -689,3 +1247,4 @@ class KeyAudioEngine {
 }
 
 export const audioEngine = new KeyAudioEngine();
+export type { SoundPackSummary };

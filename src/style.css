@@ -1,5 +1,24 @@
 @import "tailwindcss";
 
+/* 注册原生 CSS 颜色属性，让切歌时的专辑双色氛围流光与高亮主色如液体般 850ms 平滑变色 */
+@property --aura-primary {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #34d399;
+}
+
+@property --aura-secondary {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #38bdf8;
+}
+
+@property --lyric-accent {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: #34d399;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -41,37 +60,90 @@ body,
     sans-serif;
 }
 
-/* 主题 1: 曜石黑 Obsidian — 一体化阳极氧化暗黑机身 */
+/* 主题 1: 曜石黑 Obsidian — 一体化阳极氧化暗黑机身（精密倒角高光 + 内敛深邃层次） */
 .surface-obsidian {
-  background: linear-gradient(180deg, #1b1d24 0%, #12141a 56%, #0c0e13 100%);
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: linear-gradient(180deg, #1d2028 0%, #13151c 52%, #0c0e13 100%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.14),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.65),
-    0 8px 20px -4px rgba(0, 0, 0, 0.62);
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.04),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.72),
+    0 10px 24px -4px rgba(0, 0, 0, 0.66);
 }
 
 /* 主题 2: 暖白陶 Alabaster (field) — 博朗/OP-1 极简一体化磨砂陶瓷机身 */
 .surface-field {
-  background: linear-gradient(180deg, #f9f8f4 0%, #efede7 58%, #e6e4dc 100%);
+  background: linear-gradient(180deg, #fbfaf6 0%, #f0eee8 54%, #e5e3da 100%);
   border: 1px solid rgba(24, 24, 27, 0.12);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.96),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.08),
-    0 8px 18px -4px rgba(0, 0, 0, 0.24);
+    inset 0 1px 0 rgba(255, 255, 255, 0.98),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.55),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.09),
+    0 10px 22px -4px rgba(0, 0, 0, 0.24);
 }
 
-/* 示波器精密凹槽（与机身同材质柔和内嵌，不再产生生硬黑洞割裂感） */
+/* 示波器精密凹槽（与机身同材质柔和内嵌，顶部极细暗槽边模拟 CNC 铣削倒角） */
 .scope-well-obsidian {
-  background: linear-gradient(180deg, rgba(0, 0, 0, 0.42) 0%, rgba(0, 0, 0, 0.26) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.06);
-  box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.5);
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.48) 0%, rgba(0, 0, 0, 0.28) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  box-shadow:
+    inset 0 1.5px 4px rgba(0, 0, 0, 0.56),
+    0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
 .scope-well-field {
-  background: linear-gradient(180deg, rgba(24, 24, 27, 0.055) 0%, rgba(24, 24, 27, 0.03) 100%);
-  border: 1px solid rgba(24, 24, 27, 0.075);
-  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.06);
+  background: linear-gradient(180deg, rgba(24, 24, 27, 0.06) 0%, rgba(24, 24, 27, 0.028) 100%);
+  border: 1px solid rgba(24, 24, 27, 0.085);
+  box-shadow:
+    inset 0 1.5px 3.5px rgba(0, 0, 0, 0.07),
+    0 1px 0 rgba(255, 255, 255, 0.72);
+}
+
+/* 硬件面板蚀刻极细分隔线 */
+.hw-divider-dark {
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.09) 24%,
+    rgba(255, 255, 255, 0.09) 76%,
+    transparent 100%
+  );
+}
+
+.hw-divider-light {
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(24, 24, 27, 0.09) 24%,
+    rgba(24, 24, 27, 0.09) 76%,
+    transparent 100%
+  );
+}
+
+/* 迷你黑胶唱片光学斜纹反光 */
+.vinyl-sheen {
+  background: conic-gradient(
+    from 30deg,
+    transparent 0deg,
+    rgba(255, 255, 255, 0.22) 28deg,
+    transparent 62deg,
+    transparent 180deg,
+    rgba(255, 255, 255, 0.16) 208deg,
+    transparent 242deg
+  );
+}
+
+/* 雕刻键帽风快捷键微徽章 */
+.kbd-chip-dark {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.1) 0%, rgba(255, 255, 255, 0.04) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.45);
+}
+
+.kbd-chip-light {
+  background: linear-gradient(180deg, #ffffff 0%, #f1efe9 100%);
+  border: 1px solid rgba(24, 24, 27, 0.12);
+  box-shadow: inset 0 -1px 0 rgba(24, 24, 27, 0.08);
 }
 
 /* 轻质精密按压反馈 */
@@ -109,70 +181,73 @@ body,
    动态歌词舞台引擎 v2（4 套高辨识度动效 + 音频共振 + 双主题高对比校准）
    ========================================================================== */
 
-/* 1. 逐字柔光浮起波浪（Apple Music 同款：字字轻抬点亮，绝不劈裂单字） */
-.lyric-c-tok {
-  transform-origin: center bottom;
-  transition:
-    transform 240ms cubic-bezier(0.22, 1.38, 0.36, 1),
-    color 180ms ease,
-    opacity 180ms ease;
-  will-change: transform;
+/* 1. Apple Music 同款 60fps 双层柔边光学扫光（3 段式液态羽化遮罩，静态像素锁死绝对零抖动） */
+.lyric-theme-dark .lyric-k-base {
+  color: rgba(255, 255, 255, 0.34);
 }
-
-.lyric-theme-dark .lyric-c-wait {
-  color: rgba(255, 255, 255, 0.36);
-}
-.lyric-theme-dark .lyric-c-lead {
-  color: rgba(255, 255, 255, 0.72);
-  transform: translate3d(0, -0.7px, 0);
-}
-.lyric-theme-dark .lyric-c-crest {
-  color: color-mix(in srgb, var(--lyric-accent, #34d399) 76%, #ffffff);
-  transform: translate3d(0, -2px, 0) scale(1.07);
-}
-.lyric-theme-dark .lyric-c-done {
+.lyric-theme-dark .lyric-k-fill {
   color: #ffffff;
-  transform: translate3d(0, 0, 0);
+  text-shadow: 0 0 13px color-mix(in srgb, var(--lyric-accent, #34d399) 38%, transparent);
+  -webkit-mask-image: linear-gradient(
+    90deg,
+    #000 0%,
+    #000 calc(var(--sweep-px, 0px) - 18px),
+    rgba(0, 0, 0, 0.48) calc(var(--sweep-px, 0px) - 7px),
+    transparent calc(var(--sweep-px, 0px) + 5px)
+  );
+  mask-image: linear-gradient(
+    90deg,
+    #000 0%,
+    #000 calc(var(--sweep-px, 0px) - 18px),
+    rgba(0, 0, 0, 0.48) calc(var(--sweep-px, 0px) - 7px),
+    transparent calc(var(--sweep-px, 0px) + 5px)
+  );
 }
 
-.lyric-theme-light .lyric-c-wait {
-  color: rgba(24, 24, 27, 0.34);
+.lyric-theme-light .lyric-k-base {
+  color: rgba(24, 24, 27, 0.30);
 }
-.lyric-theme-light .lyric-c-lead {
-  color: rgba(24, 24, 27, 0.68);
-  transform: translate3d(0, -0.7px, 0);
-}
-.lyric-theme-light .lyric-c-crest {
-  color: var(--lyric-accent, #ff5500);
-  transform: translate3d(0, -2px, 0) scale(1.07);
-}
-.lyric-theme-light .lyric-c-done {
+.lyric-theme-light .lyric-k-fill {
   color: #111216;
-  transform: translate3d(0, 0, 0);
+  text-shadow: 0 0 9px color-mix(in srgb, var(--lyric-accent, #ff5500) 24%, transparent);
+  -webkit-mask-image: linear-gradient(
+    90deg,
+    #000 0%,
+    #000 calc(var(--sweep-px, 0px) - 18px),
+    rgba(0, 0, 0, 0.48) calc(var(--sweep-px, 0px) - 7px),
+    transparent calc(var(--sweep-px, 0px) + 5px)
+  );
+  mask-image: linear-gradient(
+    90deg,
+    #000 0%,
+    #000 calc(var(--sweep-px, 0px) - 18px),
+    rgba(0, 0, 0, 0.48) calc(var(--sweep-px, 0px) - 7px),
+    transparent calc(var(--sweep-px, 0px) + 5px)
+  );
 }
 
-/* 流体切句并发双槽景深上滑（彻底消除 out-in 空闪） */
+/* 流体切句并发双槽景深上滑（Apple Music 级阻尼曲线，平滑无过冲抖动） */
 .lyric-fluid-enter-active {
   transition:
-    opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 310ms cubic-bezier(0.22, 1, 0.36, 1),
-    filter 250ms ease-out;
+    opacity 320ms cubic-bezier(0.25, 1, 0.5, 1),
+    transform 380ms cubic-bezier(0.25, 1, 0.5, 1),
+    filter 280ms ease-out;
 }
 .lyric-fluid-leave-active {
   transition:
-    opacity 190ms cubic-bezier(0.4, 0, 1, 1),
-    transform 230ms cubic-bezier(0.4, 0, 1, 1),
-    filter 190ms ease-in;
+    opacity 220ms cubic-bezier(0.4, 0, 0.8, 1),
+    transform 260ms cubic-bezier(0.4, 0, 0.8, 1),
+    filter 200ms ease-in;
 }
 .lyric-fluid-enter-from {
   opacity: 0;
-  transform: translate3d(0, 12px, 0) scale(0.96);
-  filter: blur(1.4px);
+  transform: translate3d(0, 10px, 0);
+  filter: blur(1.2px);
 }
 .lyric-fluid-leave-to {
   opacity: 0;
-  transform: translate3d(0, -12px, 0) scale(0.95);
-  filter: blur(1.8px);
+  transform: translate3d(0, -10px, 0);
+  filter: blur(1.4px);
 }
 
 /* 2. 物理弹簧提词滚轮 + 左侧垂直律动标尺 + 低音微脉冲 */
@@ -206,9 +281,7 @@ body,
   color: #111216;
 }
 .lyric-spring-beat {
-  transform-origin: left center;
-  scale: calc(1 + var(--beat-energy, 0) * 0.028);
-  transition: scale 90ms ease-out;
+  /* 保持文字像素稳定不随低音高频抖动 */
 }
 
 .lyric-spring-enter-active {
@@ -264,7 +337,7 @@ body,
 }
 .lyric-theme-dark .lyric-k-hot {
   color: color-mix(in srgb, var(--lyric-accent, #34d399) 75%, #ffffff);
-  transform: translate3d(0, -2px, 0) scale(1.09);
+  transform: translate3d(0, -1px, 0);
 }
 
 .lyric-theme-light .lyric-k-wait {
@@ -275,7 +348,7 @@ body,
 }
 .lyric-theme-light .lyric-k-hot {
   color: var(--lyric-accent, #ff5500);
-  transform: translate3d(0, -2px, 0) scale(1.09);
+  transform: translate3d(0, -1px, 0);
 }
 
 .lyric-k-rail {
@@ -440,23 +513,26 @@ body,
   animation: lyric-shimmer-sweep 560ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-/* 专辑双色弥散氛围流光背景（无无限位移重绘，仅随切歌和低音微呼吸，极低 GPU 占用） */
+/* 专辑双色弥散氛围流光背景（配合 @property，切歌时 850ms 液态平滑变色，仅随低音微呼吸） */
 .ambient-aura {
   pointer-events: none;
   position: absolute;
   inset: -6px;
   background:
     radial-gradient(
-      62% 95% at 22% 35%,
-      color-mix(in srgb, var(--aura-primary, #34d399) 28%, transparent) 0%,
+      64% 96% at 20% 34%,
+      color-mix(in srgb, var(--aura-primary, #34d399) 30%, transparent) 0%,
       transparent 72%
     ),
     radial-gradient(
-      58% 90% at 80% 72%,
-      color-mix(in srgb, var(--aura-secondary, #38bdf8) 24%, transparent) 0%,
+      60% 92% at 82% 72%,
+      color-mix(in srgb, var(--aura-secondary, #38bdf8) 26%, transparent) 0%,
       transparent 74%
     );
-  transition: opacity 220ms ease-out;
+  transition:
+    --aura-primary 850ms cubic-bezier(0.22, 1, 0.36, 1),
+    --aura-secondary 850ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 260ms ease-out;
 }
 
 .ambient-aura-dark {
@@ -490,6 +566,22 @@ body,
 
 .lyric-dot-3 {
   animation-delay: 0.44s;
+}
+
+/* 抽屉内全曲滚动歌词细轨道（静默优雅，绝不出现粗糙原生滚动条） */
+.lyric-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(161, 161, 170, 0.28) transparent;
+}
+.lyric-scroll::-webkit-scrollbar {
+  width: 3px;
+}
+.lyric-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.lyric-scroll::-webkit-scrollbar-thumb {
+  background: rgba(161, 161, 170, 0.3);
+  border-radius: 999px;
 }
 
 @media (prefers-reduced-motion: reduce) {

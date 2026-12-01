@@ -34,13 +34,15 @@ function loadImageSafe(src: string): Promise<HTMLImageElement | null> {
 }
 
 /**
- * 渲染 2x 高分 OP-1 工业风今日心流战报卡片（含今日提速神曲与真实专辑封面）并写入剪贴板
+ * 渲染 2x 高分 OP-1 / Obsidian 双材质今日心流战报卡片（含双色微流光、提速神曲与防错配封面）并写入剪贴板
  */
 export async function exportDailyShareCard(
   today: DailyRecord,
   week: DaySummary[],
   coverDataUrl?: string | null,
-  accentHex = "#ff5500"
+  accentHex = "#ff5500",
+  currentMediaTrack?: { title: string; artist: string } | null,
+  theme: "obsidian" | "field" = "obsidian"
 ): Promise<"copied" | "downloaded"> {
   const topTrack = getTopCodingTracks(today, 1)[0] ?? null;
   const hasBgmBanner = Boolean(topTrack);
@@ -56,19 +58,36 @@ export async function exportDailyShareCard(
   if (!ctx) throw new Error("Canvas context unavailable");
   ctx.scale(scale, scale);
 
-  // 1. 暖银金属外壳底板
+  // 1. 跟随当前材质主题的外壳底板（曜石黑阳极氧化金属 / 暖白陶磨砂陶瓷）
   const bg = ctx.createLinearGradient(0, 0, 0, H);
-  bg.addColorStop(0, "#f2f1ec");
-  bg.addColorStop(1, "#dad8d0");
+  if (theme === "field") {
+    bg.addColorStop(0, "#f5f4ef");
+    bg.addColorStop(1, "#dcdad2");
+  } else {
+    bg.addColorStop(0, "#252934");
+    bg.addColorStop(1, "#14161e");
+  }
   roundRect(ctx, 0, 0, W, H, 24);
   ctx.fillStyle = bg;
   ctx.fill();
+  ctx.strokeStyle = theme === "field" ? "rgba(24,24,27,0.12)" : "rgba(255,255,255,0.12)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
 
-  // 2. 内嵌深黑 OLED 数据面板
+  // 2. 内嵌深黑 OLED 数据面板 + 极柔专辑主色氛围流光
   roundRect(ctx, 18, 18, W - 36, H - 36, 16);
   ctx.fillStyle = "#0b0c10";
   ctx.fill();
-  ctx.strokeStyle = "rgba(255,255,255,0.08)";
+  ctx.save();
+  ctx.clip();
+  const aura = ctx.createRadialGradient(140, 68, 10, 140, 68, 340);
+  aura.addColorStop(0, `${accentHex}28`);
+  aura.addColorStop(1, "rgba(11,12,16,0)");
+  ctx.fillStyle = aura;
+  ctx.fillRect(18, 18, W - 36, H - 36);
+  ctx.restore();
+  roundRect(ctx, 18, 18, W - 36, H - 36, 16);
+  ctx.strokeStyle = "rgba(255,255,255,0.09)";
   ctx.lineWidth = 1;
   ctx.stroke();
 
@@ -197,7 +216,16 @@ export async function exportDailyShareCard(
     ctx.stroke();
 
     let textStartX = tBoxX + 16;
-    if (coverDataUrl) {
+    const coverMatchesTopTrack =
+      Boolean(coverDataUrl) &&
+      Boolean(currentMediaTrack) &&
+      currentMediaTrack!.title.trim().toLowerCase() === topTrack.title.trim().toLowerCase() &&
+      (!topTrack.artist ||
+        !currentMediaTrack!.artist ||
+        currentMediaTrack!.artist.trim().toLowerCase() === topTrack.artist.trim().toLowerCase());
+
+    let drewCover = false;
+    if (coverMatchesTopTrack && coverDataUrl) {
       const img = await loadImageSafe(coverDataUrl);
       if (img) {
         ctx.save();
@@ -205,9 +233,40 @@ export async function exportDailyShareCard(
         ctx.clip();
         ctx.drawImage(img, tBoxX + 12, tBoxY + 11, 40, 40);
         ctx.restore();
-        textStartX = tBoxX + 64;
+        drewCover = true;
       }
     }
+
+    if (!drewCover) {
+      // 切歌后未匹配到神曲封面时绘制极简黑胶唱片占位徽章，防止封面与曲名张冠李戴
+      const vx = tBoxX + 32;
+      const vy = tBoxY + 31;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(vx, vy, 19, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(255,255,255,0.06)";
+      ctx.fill();
+      ctx.strokeStyle = "rgba(255,255,255,0.12)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(vx, vy, 12, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(255,255,255,0.08)";
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(vx, vy, 6, 0, Math.PI * 2);
+      ctx.fillStyle = accentHex;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(vx, vy, 2, 0, Math.PI * 2);
+      ctx.fillStyle = "#0b0c10";
+      ctx.fill();
+      ctx.restore();
+    }
+    textStartX = tBoxX + 64;
 
     ctx.fillStyle = accentHex;
     ctx.font = '600 9.5px "Cascadia Mono", Consolas, monospace';
@@ -234,10 +293,11 @@ export async function exportDailyShareCard(
 
   // 7. 底部签名与编码专注度
   const focusPct = computeCodingFocusPct(today);
+  const tapeSuffix = today.completedTapes > 0 ? `   ·   TAPES: ${today.completedTapes}` : "";
   ctx.fillStyle = "#71717a";
   ctx.font = '600 10px "Cascadia Mono", Consolas, monospace';
   ctx.fillText(
-    `CODE FOCUS: ${focusPct}%   ·   LINES: ${today.kinds.enter}   ·   100% LOCAL ZERO-KEYLOG`,
+    `CODE FOCUS: ${focusPct}%   ·   LINES: ${today.kinds.enter}${tapeSuffix}   ·   100% LOCAL ZERO-KEYLOG`,
     42,
     H - 36
   );

@@ -25,6 +25,7 @@ pub struct NeteaseLyricCandidate {
     pub name: String,
     pub artist: String,
     pub duration_secs: u32,
+    pub match_score: i32,
     pub yrc: String,
     pub lrc: String,
     pub tlyric: String,
@@ -173,6 +174,10 @@ struct SearchSong {
     #[serde(default)]
     name: String,
     #[serde(default)]
+    alias: Vec<String>,
+    #[serde(default, rename = "transNames")]
+    trans_names: Vec<String>,
+    #[serde(default)]
     duration: u64,
     #[serde(default)]
     artists: Vec<SearchArtist>,
@@ -182,6 +187,10 @@ struct SearchSong {
 struct SearchArtist {
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    alias: Vec<String>,
+    #[serde(default)]
+    trans: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -217,7 +226,7 @@ pub fn search_netease_candidates(
     let my_gen = SEARCH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
     let search_path = format!(
-        "/api/search/get?s={}&type=1&limit=6",
+        "/api/search/get?s={}&type=1&limit=10",
         percent_encode_utf8(q_trimmed)
     );
     let Some(search_json) = winhttp_get_netease_json(&search_path) else {
@@ -247,8 +256,45 @@ pub fn search_netease_candidates(
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(" / ");
-        let c_title = normalize_token(&song.name);
-        let c_artist = normalize_token(&artist_joined);
+
+        // 汇总歌名及全部多语言别名/译名（兼容 Apple Music 国区罗马音/英文/中文译名）
+        let mut title_forms: Vec<String> = Vec::with_capacity(1 + song.alias.len() + song.trans_names.len());
+        let main_title_norm = normalize_token(&song.name);
+        if !main_title_norm.is_empty() {
+            title_forms.push(main_title_norm);
+        }
+        for al in song.alias.iter().chain(song.trans_names.iter()) {
+            let n = normalize_token(al);
+            if !n.is_empty() {
+                title_forms.push(n);
+            }
+        }
+
+        // 汇总歌手原名、别名与中文译名（例如 "青山テルマ" <-> "青山黛玛" / "Thelma Aoyama"）
+        let mut artist_forms: Vec<String> = Vec::new();
+        let joined_norm = normalize_token(&artist_joined);
+        if !joined_norm.is_empty() {
+            artist_forms.push(joined_norm);
+        }
+        for a in &song.artists {
+            let n = normalize_token(&a.name);
+            if !n.is_empty() {
+                artist_forms.push(n);
+            }
+            for al in &a.alias {
+                let an = normalize_token(al);
+                if !an.is_empty() {
+                    artist_forms.push(an);
+                }
+            }
+            if let Some(ref tr) = a.trans {
+                let tn = normalize_token(tr);
+                if !tn.is_empty() {
+                    artist_forms.push(tn);
+                }
+            }
+        }
+
         let dur_s = (song.duration / 1000) as u32;
         let dur_diff = if duration_secs > 10 && dur_s > 10 {
             (dur_s as i32 - duration_secs as i32).abs()
@@ -258,46 +304,74 @@ pub fn search_netease_candidates(
 
         let mut score: i32 = 0;
         if !norm_title.is_empty() {
-            if c_title == norm_title {
+            if title_forms.iter().any(|t| t == &norm_title) {
                 score += 65;
-            } else if c_title.contains(&norm_title) || norm_title.contains(&c_title) {
-                score += 32;
+            } else if title_forms
+                .iter()
+                .any(|t| t.contains(&norm_title) || norm_title.contains(t.as_str()))
+            {
+                score += 34;
+            } else if dur_diff <= 1 {
+                // 跨语种标题（如 "Nandomo" vs "何度も" 无别名时），若时长 1s 内吻合且网易云搜索返回靠前，仅轻罚不直接抹杀
+                score -= 12;
             } else {
-                score -= 50;
+                score -= 48;
             }
         }
 
-        if !norm_artist.is_empty() && !c_artist.is_empty() {
-            if c_artist == norm_artist {
+        if !norm_artist.is_empty() && !artist_forms.is_empty() {
+            if artist_forms.iter().any(|a| a == &norm_artist) {
                 score += 45;
-            } else if c_artist.contains(&norm_artist) || norm_artist.contains(&c_artist) {
-                score += 24;
+            } else if artist_forms
+                .iter()
+                .any(|a| a.contains(&norm_artist) || norm_artist.contains(a.as_str()))
+            {
+                score += 26;
+            } else if dur_diff <= 1 {
+                score -= 6;
             } else {
                 score -= 20;
             }
         }
 
-        // 严控版本时长误差：3 秒内高奖，超过 14 秒直接重罚（防 Live / DJ / 错版）
-        if dur_diff <= 2 {
+        // 严控版本时长误差：1 秒内高奖，超过 6 秒重罚，超过 12 秒淘汰（杜绝 Live / Radio Edit / DJ 错版压过原版）
+        if dur_diff <= 1 {
+            score += 28;
+        } else if dur_diff <= 2 {
             score += 20;
         } else if dur_diff <= 4 {
-            score += 10;
-        } else if dur_diff > 14 {
-            score -= 80;
+            score += 8;
+        } else if dur_diff > 12 {
+            score -= 95;
         } else {
-            score -= dur_diff * 4;
+            score -= (dur_diff - 3) * 8;
         }
 
-        // 过滤明显翻唱/伴奏/DJ 噪声（除非原曲标题本身就含这些词）
+        // 过滤明显翻唱/现场/伴奏/加速/DJ 噪声（除非原曲标题本身就含这些词）
         let name_lower = song.name.to_lowercase();
         let orig_lower = title.to_lowercase();
-        for noisy in ["伴奏", "翻唱", "dj", "remix", "原唱"] {
+        for noisy in [
+            "伴奏",
+            "翻唱",
+            "cover",
+            "dj",
+            "remix",
+            "原唱",
+            "live",
+            "现场",
+            "演唱会",
+            "纯音乐",
+            "sped up",
+            "slowed",
+            "吉他版",
+            "钢琴版",
+        ] {
             if name_lower.contains(noisy) && !orig_lower.contains(noisy) {
-                score -= 28;
+                score -= 34;
             }
         }
 
-        if score >= 15 {
+        if score >= 25 {
             scored.push((score, song, artist_joined));
         }
     }
@@ -305,7 +379,7 @@ pub fn search_netease_candidates(
     scored.sort_by(|a, b| b.0.cmp(&a.0));
 
     let mut results = Vec::new();
-    for (_, song, artist_joined) in scored.into_iter().take(2) {
+    for (match_score, song, artist_joined) in scored.into_iter().take(3) {
         if SEARCH_GEN.load(Ordering::Relaxed) != my_gen {
             break;
         }
@@ -327,6 +401,7 @@ pub fn search_netease_candidates(
                 name: song.name,
                 artist: artist_joined,
                 duration_secs: (song.duration / 1000) as u32,
+                match_score,
                 yrc,
                 lrc,
                 tlyric,

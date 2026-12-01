@@ -11,19 +11,33 @@ const props = defineProps<{
   nowPlayingLine?: string;
   size?: "hud" | "pill" | "panel";
   milestoneFlash?: boolean;
+  /** 统一权威歌词时钟（秒，已含 lookahead 与用户偏移），彻底消除组件内双时钟漂移 */
+  getLyricClock?: () => number;
 }>();
 
 const trackRef = ref<HTMLElement | null>(null);
 const activeLineRef = ref<HTMLElement | null>(null);
+const karaokeMeasureRef = ref<HTMLElement | null>(null);
 const isOverflowing = ref(false);
 const activeTokenIdx = ref(-1);
 
+interface TokenBound {
+  left: number;
+  right: number;
+}
+
 let rafId = 0;
 let overflowPx = 0;
+let trackClientW = 0;
+let totalTextW = 0;
+let tokenBounds: TokenBound[] = [];
+let currentPanX = 0;
 let linePerfAnchor = 0;
 let lineDurationMs = 3200;
 let lastLineKey = "";
-let lastPaintTs = 0;
+let lastFrameTs = 0;
+let trackResizeObserver: ResizeObserver | null = null;
+let unmounted = false;
 
 const sizeKind = computed(() => props.size ?? "hud");
 interface TimedToken {
@@ -112,6 +126,10 @@ const timedTokens = computed<TimedToken[]>(() => {
   });
 });
 
+const karaokeFullText = computed(() =>
+  timedTokens.value.length > 0 ? timedTokens.value.map((t) => t.text).join("") : props.snap.current
+);
+
 const kineticStaggerMs = computed(() => {
   const n = Math.max(1, timedTokens.value.length);
   return Math.min(26, Math.max(8, Math.round(230 / n)));
@@ -134,8 +152,15 @@ const interludeImminent = computed(
   () =>
     props.snap.isInterlude &&
     props.snap.interludeRemaining > 0 &&
-    props.snap.interludeRemaining <= 1.15
+    props.snap.interludeRemaining <= 1.25
 );
+
+const interludeCountdownSecs = computed(() => {
+  if (!props.snap.isInterlude) return 0;
+  const rem = props.snap.interludeRemaining;
+  if (rem <= 0.15 || rem > 3.5) return 0;
+  return Math.ceil(rem);
+});
 
 const transitionName = computed(() => {
   switch (props.styleMode) {
@@ -186,30 +211,87 @@ function measureOverflow() {
   const el = activeLineRef.value;
   if (!track || !el) {
     overflowPx = 0;
+    trackClientW = 0;
+    totalTextW = 0;
+    tokenBounds = [];
     isOverflowing.value = false;
     return;
   }
-  const diff = Math.ceil(el.scrollWidth - track.clientWidth);
-  overflowPx = diff > 3 ? diff + 8 : 0;
+  trackClientW = track.clientWidth;
+  totalTextW = el.scrollWidth;
+  const diff = Math.ceil(totalTextW - trackClientW);
+  overflowPx = diff > 3 ? diff + 10 : 0;
   isOverflowing.value = overflowPx > 0;
+
+  // 一次性预测量所有字词精确像素区间，动画循环内 0 次 DOM 布局查询（彻底消除重排抖动）
+  const measureEl = karaokeMeasureRef.value;
+  if (measureEl && props.styleMode === "karaoke") {
+    const baseRect = measureEl.getBoundingClientRect();
+    const bounds: TokenBound[] = [];
+    const children = measureEl.children;
+    for (let i = 0; i < children.length; i++) {
+      const r = (children[i] as HTMLElement).getBoundingClientRect();
+      bounds.push({
+        left: Math.max(0, r.left - baseRect.left),
+        right: Math.max(0, r.right - baseRect.left),
+      });
+    }
+    tokenBounds = bounds;
+    if (baseRect.width > 0) {
+      totalTextW = baseRect.width;
+    }
+  } else {
+    tokenBounds = [];
+  }
 }
 
-function applyProgressToDom(elapsedSec: number, p: number) {
+function readElapsedSec(): number {
+  if (props.getLyricClock) {
+    return Math.max(0, props.getLyricClock() - props.snap.lineStart);
+  }
+  return Math.max(0, (performance.now() - linePerfAnchor) / 1000);
+}
+
+/** 按真实逐字时间表计算毫秒级连续扫光像素位置（字间换气自然停顿，拉长音丝滑推进） */
+function computeSweepPx(elapsedSec: number, p: number): number {
+  const list = timedTokens.value;
+  const len = list.length;
+  if (props.styleMode === "karaoke" && len > 0 && tokenBounds.length === len) {
+    if (elapsedSec <= list[0].startSec) return 0;
+    const lastIdx = len - 1;
+    if (elapsedSec >= list[lastIdx].endSec) {
+      return totalTextW + 18;
+    }
+    for (let i = 0; i < len; i++) {
+      const tok = list[i];
+      if (elapsedSec < tok.startSec) {
+        return i > 0 ? tokenBounds[i - 1].right : 0;
+      }
+      if (elapsedSec <= tok.endSec) {
+        const dur = Math.max(0.04, tok.endSec - tok.startSec);
+        const ratio = Math.min(1, Math.max(0, (elapsedSec - tok.startSec) / dur));
+        const b = tokenBounds[i];
+        return b.left + (b.right - b.left) * ratio;
+      }
+    }
+    return totalTextW + 18;
+  }
+  return p * (totalTextW + 18);
+}
+
+function applyProgressToDom(elapsedSec: number, p: number, dtSec: number) {
   const el = activeLineRef.value;
   if (!el) return;
 
   const pct = (p * 100).toFixed(2);
   el.style.setProperty("--lp", `${pct}%`);
 
-  if (overflowPx > 0) {
-    const panRatio = Math.min(1, Math.max(0, (p - 0.2) / 0.66));
-    const eased = panRatio * panRatio * (3 - 2 * panRatio);
-    el.style.transform = `translate3d(-${(eased * overflowPx).toFixed(1)}px, 0, 0)`;
-  } else {
-    el.style.transform = "translate3d(0, 0, 0)";
+  const sweepPx = computeSweepPx(elapsedSec, p);
+  if (props.styleMode === "karaoke") {
+    el.style.setProperty("--sweep-px", `${sweepPx.toFixed(2)}px`);
   }
 
-  if (props.styleMode === "karaoke" || props.styleMode === "kinetic") {
+  if (props.styleMode === "kinetic") {
     const list = timedTokens.value;
     const len = list.length;
     if (len > 0) {
@@ -230,6 +312,29 @@ function applyProgressToDom(elapsedSec: number, p: number) {
       }
     }
   }
+
+  // 帧率无关指数平滑跟焦（60Hz/120Hz/165Hz 同款丝滑液体推进，无离散跳动与句尾回弹）
+  if (overflowPx > 0) {
+    const focusPx = Math.min(totalTextW, Math.max(0, sweepPx));
+    const targetPan =
+      trackClientW > 0
+        ? Math.min(overflowPx, Math.max(0, focusPx - trackClientW * 0.44))
+        : Math.min(overflowPx, p * overflowPx);
+
+    if (dtSec <= 0) {
+      currentPanX = targetPan;
+    } else {
+      const alpha = 1 - Math.exp(-Math.min(0.1, dtSec) * 7.5);
+      currentPanX =
+        Math.abs(targetPan - currentPanX) < 0.15
+          ? targetPan
+          : currentPanX + (targetPan - currentPanX) * alpha;
+    }
+    el.style.transform = `translate3d(-${currentPanX.toFixed(2)}px, 0, 0)`;
+  } else {
+    currentPanX = 0;
+    el.style.transform = "translate3d(0, 0, 0)";
+  }
 }
 
 function tickSmooth(nowTs: number) {
@@ -238,15 +343,19 @@ function tickSmooth(nowTs: number) {
     return;
   }
 
-  // ~30fps 更新兼顾真逐字精准度与极低透明窗体 GPU 合成开销
-  if (nowTs - lastPaintTs >= 32) {
-    lastPaintTs = nowTs;
-    const elapsedSec = Math.max(0, (performance.now() - linePerfAnchor) / 1000);
-    const p = Math.min(1, Math.max(0, (elapsedSec * 1000) / Math.max(800, lineDurationMs)));
-    applyProgressToDom(elapsedSec, p);
-    if (p >= 1) {
-      return;
-    }
+  // 满帧原生刷新率驱动（零人为 30fps 掉帧卡顿，对标 Apple Music 丝滑度）
+  const dtSec = lastFrameTs > 0 ? Math.min(0.1, Math.max(0.001, (nowTs - lastFrameTs) / 1000)) : 0.016;
+  lastFrameTs = nowTs;
+
+  const elapsedSec = readElapsedSec();
+  const p = Math.min(1, Math.max(0, (elapsedSec * 1000) / Math.max(500, lineDurationMs)));
+  applyProgressToDom(elapsedSec, p, dtSec);
+
+  const list = timedTokens.value;
+  const tailSec = list.length > 0 ? list[list.length - 1].endSec : lineDurationMs / 1000;
+  const panSettled = overflowPx <= 0 || Math.abs(currentPanX - overflowPx) < 0.35;
+  if (p >= 1 && elapsedSec >= tailSec + 0.12 && panSettled) {
+    return;
   }
 
   rafId = requestAnimationFrame(tickSmooth);
@@ -254,13 +363,14 @@ function tickSmooth(nowTs: number) {
 
 function startOrSyncRaf() {
   stopRaf();
-  if (document.hidden || !props.isPlaying || props.snap.isInterlude || !props.snap.current) {
+  if (document.hidden || props.snap.isInterlude || !props.snap.current) {
     return;
   }
-  const initialP = Math.min(1, Math.max(0, props.snap.lineProgress));
-  applyProgressToDom(Math.max(0, props.snap.elapsedInLine), initialP);
-  if (initialP < 1) {
-    lastPaintTs = 0;
+  const elapsedSec = readElapsedSec();
+  const initialP = Math.min(1, Math.max(0, (elapsedSec * 1000) / Math.max(500, lineDurationMs)));
+  applyProgressToDom(elapsedSec, initialP, 0);
+  if (props.isPlaying) {
+    lastFrameTs = 0;
     rafId = requestAnimationFrame(tickSmooth);
   }
 }
@@ -268,11 +378,15 @@ function startOrSyncRaf() {
 function resyncLine(forceReset = false) {
   const key = lineKey.value;
   const changed = forceReset || key !== lastLineKey;
-  lineDurationMs = Math.max(900, props.snap.singDuration * 1000);
+  const list = timedTokens.value;
+  const wordEndMs = list.length > 0 ? list[list.length - 1].endSec * 1000 : 0;
+  lineDurationMs = Math.max(500, props.snap.singDuration * 1000, wordEndMs);
 
   if (changed) {
     lastLineKey = key;
     activeTokenIdx.value = -1;
+    currentPanX = 0;
+    lastFrameTs = 0;
     linePerfAnchor = performance.now() - props.snap.elapsedInLine * 1000;
     void nextTick(() => {
       measureOverflow();
@@ -281,10 +395,12 @@ function resyncLine(forceReset = false) {
     return;
   }
 
-  const predictedElapsed = (performance.now() - linePerfAnchor) / 1000;
-  if (Math.abs(predictedElapsed - props.snap.elapsedInLine) > 0.35) {
-    linePerfAnchor = performance.now() - props.snap.elapsedInLine * 1000;
-    startOrSyncRaf();
+  if (!props.getLyricClock) {
+    const predictedElapsed = (performance.now() - linePerfAnchor) / 1000;
+    if (Math.abs(predictedElapsed - props.snap.elapsedInLine) > 0.12) {
+      linePerfAnchor = performance.now() - props.snap.elapsedInLine * 1000;
+      startOrSyncRaf();
+    }
   }
 }
 
@@ -294,15 +410,6 @@ function onVisibilityChange() {
   } else {
     resyncLine(true);
   }
-}
-
-function karaokeCharClass(idx: number): string {
-  const cur = activeTokenIdx.value;
-  if (cur < 0) return "lyric-c-wait";
-  if (idx < cur) return "lyric-c-done";
-  if (idx === cur) return "lyric-c-crest";
-  if (idx === cur + 1) return "lyric-c-lead";
-  return "lyric-c-wait";
 }
 
 watch(
@@ -322,7 +429,8 @@ watch(
 watch(
   () => props.snap.elapsedInLine,
   () => {
-    if (!props.snap.isInterlude && props.snap.current) {
+    // 拥有共享权威时钟时禁止外部 40ms 定时器反复打断/重启 RAF
+    if (!props.getLyricClock && !props.snap.isInterlude && props.snap.current) {
       resyncLine(false);
     }
   }
@@ -341,12 +449,42 @@ watch(
 
 onMounted(() => {
   document.addEventListener("visibilitychange", onVisibilityChange);
+  if (typeof ResizeObserver !== "undefined") {
+    trackResizeObserver = new ResizeObserver(() => {
+      if (!unmounted && !props.snap.isInterlude && props.snap.current) {
+        measureOverflow();
+        startOrSyncRaf();
+      }
+    });
+    if (trackRef.value) {
+      trackResizeObserver.observe(trackRef.value);
+    }
+  }
+  if (typeof document !== "undefined" && document.fonts?.ready) {
+    void document.fonts.ready.then(() => {
+      if (!unmounted && !props.snap.isInterlude && props.snap.current) {
+        measureOverflow();
+        startOrSyncRaf();
+      }
+    });
+  }
   resyncLine(true);
 });
 
+watch(trackRef, (el, prev) => {
+  if (!trackResizeObserver) return;
+  if (prev) trackResizeObserver.unobserve(prev);
+  if (el) trackResizeObserver.observe(el);
+});
+
 onBeforeUnmount(() => {
+  unmounted = true;
   stopRaf();
   document.removeEventListener("visibilitychange", onVisibilityChange);
+  if (trackResizeObserver) {
+    trackResizeObserver.disconnect();
+    trackResizeObserver = null;
+  }
 });
 </script>
 
@@ -362,31 +500,44 @@ onBeforeUnmount(() => {
   >
     <!-- 1. 前奏 / 长间奏蓄力倒计时呼吸态 -->
     <template v-if="snap.isInterlude">
-      <div class="flex items-center gap-1.5" :class="trackHeightClass" data-tauri-drag-region>
-        <span
-          class="flex shrink-0 items-center transition-all duration-300"
-          :class="interludeImminent ? 'gap-[1.5px] scale-110' : 'gap-[3px]'"
-          :style="{ color: accentHex }"
-        >
+      <div class="flex items-center justify-between gap-1.5" :class="trackHeightClass" data-tauri-drag-region>
+        <div class="flex min-w-0 flex-1 items-center gap-1.5" data-tauri-drag-region>
           <span
-            v-for="(dot, i) in interludeDots"
-            :key="i"
-            class="h-[4.5px] w-[4.5px] rounded-full bg-current transition-transform duration-200"
-            :style="{
-              opacity: dot.opacity,
-              transform: `scale(${dot.scale})`,
-            }"
-          />
-        </span>
+            class="flex shrink-0 items-center transition-all duration-300"
+            :class="interludeImminent ? 'gap-[1.5px] scale-110' : 'gap-[3px]'"
+            :style="{ color: accentHex }"
+          >
+            <span
+              v-for="(dot, i) in interludeDots"
+              :key="i"
+              class="h-[4.5px] w-[4.5px] rounded-full bg-current transition-transform duration-200"
+              :style="{
+                opacity: dot.opacity,
+                transform: `scale(${dot.scale})`,
+              }"
+            />
+          </span>
+          <span
+            data-tauri-drag-region
+            class="truncate"
+            :class="[
+              sizeKind === 'panel' ? 'text-[10.5px] font-semibold' : 'text-[11.5px] font-semibold',
+              light ? 'text-zinc-900' : 'text-zinc-100',
+            ]"
+          >
+            {{ nowPlayingLine || "间奏蓄力" }}
+          </span>
+        </div>
         <span
+          v-if="interludeCountdownSecs > 0"
           data-tauri-drag-region
-          class="truncate"
-          :class="[
-            sizeKind === 'panel' ? 'text-[10.5px] font-semibold' : 'text-[11.5px] font-semibold',
-            light ? 'text-zinc-900' : 'text-zinc-100',
-          ]"
+          class="font-tech shrink-0 rounded-[4px] px-1 py-[1px] text-[8.5px] leading-none font-semibold"
+          :style="{
+            color: accentHex,
+            backgroundColor: light ? `${accentHex}14` : `${accentHex}20`,
+          }"
         >
-          {{ nowPlayingLine || "间奏蓄力" }}
+          {{ interludeCountdownSecs }}s
         </span>
       </div>
 
@@ -444,15 +595,21 @@ onBeforeUnmount(() => {
                 styleMode === 'hardware' ? 'lyric-hardware-line font-tech' : '',
               ]"
             >
-              <!-- 模式 1（默认）：Apple Music 逐字柔光浮起波浪（支持 YRC 真逐字与标点加权双轨） -->
+              <!-- 模式 1（默认）：Apple Music 同款 60fps 双层柔边光学扫光（零缩放抖动、零字体重绘） -->
               <template v-if="styleMode === 'karaoke'">
-                <span
-                  v-for="(tok, idx) in timedTokens"
-                  :key="idx"
-                  class="lyric-c-tok inline-block whitespace-pre"
-                  :class="karaokeCharClass(idx)"
-                >
-                  {{ tok.text }}
+                <span class="relative inline-block whitespace-nowrap">
+                  <span ref="karaokeMeasureRef" class="lyric-k-base inline whitespace-nowrap"
+                    ><span
+                      v-for="(tok, idx) in timedTokens"
+                      :key="idx"
+                      class="inline whitespace-pre"
+                      >{{ tok.text }}</span
+                    ></span
+                  ><span
+                    aria-hidden="true"
+                    class="lyric-k-fill pointer-events-none absolute top-0 left-0 whitespace-pre"
+                    >{{ karaokeFullText }}</span
+                  >
                 </span>
               </template>
 
@@ -498,7 +655,7 @@ onBeforeUnmount(() => {
         </Transition>
       </div>
 
-      <!-- 副行：双语译文或下一句预告（清晰高可读度 + 65ms 延迟跟进上滑） -->
+      <!-- 副行：双语译文（高可读暖对比）与下句预告（轻盈微箭标）清晰区分视觉层级 -->
       <div
         v-if="subLineText"
         data-tauri-drag-region
@@ -509,19 +666,20 @@ onBeforeUnmount(() => {
           <div
             :key="subLineKey"
             data-tauri-drag-region
-            class="absolute inset-x-0 top-0 truncate font-medium"
+            class="absolute inset-x-0 top-0 flex items-center truncate"
             :class="[
               subTextClass,
               snap.subText
                 ? light
-                  ? 'text-zinc-600'
-                  : 'text-zinc-300/90'
+                  ? 'font-medium text-zinc-700/90'
+                  : 'font-medium text-zinc-200/88'
                 : light
-                  ? 'text-zinc-500/85'
-                  : 'text-zinc-400/80',
+                  ? 'font-normal text-zinc-500/75'
+                  : 'font-normal text-zinc-400/68',
             ]"
           >
-            {{ subLineText }}
+            <span v-if="!snap.subText" class="mr-1 shrink-0 text-[8.5px] opacity-45">↳</span>
+            <span class="truncate">{{ subLineText }}</span>
           </div>
         </Transition>
       </div>

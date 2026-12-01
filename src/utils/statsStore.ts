@@ -32,6 +32,7 @@ export interface DailyRecord {
   peakKpm: number;
   flowSeconds: number;
   musicFlowSeconds: number;
+  completedTapes: number;
   hourly: number[];
   kinds: KindCounts;
   categories: CategoryCounts;
@@ -59,6 +60,7 @@ export function createEmptyRecord(): DailyRecord {
     peakKpm: 0,
     flowSeconds: 0,
     musicFlowSeconds: 0,
+    completedTapes: 0,
     hourly: Array.from({ length: 24 }, () => 0),
     kinds: { char: 0, space: 0, enter: 0, backspace: 0 },
     categories: { ide: 0, terminal: 0, browser: 0, chat: 0, other: 0 },
@@ -106,6 +108,7 @@ export function loadDailyRecord(key: string): DailyRecord {
       peakKpm: parsed.peakKpm ?? 0,
       flowSeconds: parsed.flowSeconds ?? 0,
       musicFlowSeconds: parsed.musicFlowSeconds ?? 0,
+      completedTapes: parsed.completedTapes ?? 0,
       hourly,
       kinds,
       categories,

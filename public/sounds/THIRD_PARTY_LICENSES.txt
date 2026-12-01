@@ -1,0 +1,28 @@
+KeyCombo Built-in Mechanical Keyboard Audio Samples — Third-Party Licenses
+==========================================================================
+
+All built-in real mechanical keyboard recordings in this directory are distributed
+under the MIT License:
+
+1. leobog-reaper.ogg (LEOBOG Hi75 Reaper)
+   - Original 48kHz stereo recordings by Josh Comeau (button-sounds v1.0.0,
+     https://buttons.joshwcomeau.com) — MIT License.
+   - Mechvibes packaging by Dimitri Bouriez (https://dimitri-bouriez.fr)
+     via cjlangan/MechSim — MIT License.
+
+2. topre-pbt.ogg (Topre Purple Hybrid PBT)
+   - Sourced and compacted from hainguyents13/mechvibes official soundpacks
+     (https://github.com/hainguyents13/mechvibes) — MIT License.
+
+3. holy-panda.ogg (Holy Panda)
+   - Copyright (c) Thomas Lai, via cjlangan/MechSim — MIT License.
+
+4. creamy-thock.ogg (Creamy Generic)
+   - Sourced from cjlangan/MechSim (https://github.com/cjlangan/MechSim) — MIT License.
+
+MIT License:
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+these audio assets and associated documentation files, to deal in them without
+restriction, including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies, subject to including the
+above copyright and permission notices.

@@ -1,8 +1,8 @@
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 #[cfg(windows)]
@@ -54,6 +54,8 @@ pub struct MediaInfoPayload {
     pub duration_ms: u64,
     /// SMTC LastUpdatedTime 对应的 Unix 毫秒时间戳（用于精确还原真实播放进度）
     pub anchor_wall_ms: u64,
+    /// 播放倍速（百分比整数，100 表示 1.00x，兼容 0.25x..=4.00x）
+    pub playback_rate_x100: u32,
     pub cover_data_url: Option<String>,
     /// 为 true 时表示封面与上一帧完全一致，前端复用本地已缓存封面，避免每次进度更新重复经 IPC 序列化数百 KB Base64
     pub cover_unchanged: bool,
@@ -62,9 +64,9 @@ pub struct MediaInfoPayload {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioSpectrumPayload {
-    /// 20 段对数频率能量（0..=100）
-    pub bands: Vec<u8>,
-    /// 持续音频流检测（过滤单次短促敲键声，仅真实音乐/视频触发频谱态）
+    /// 20 段对数频率能量（0..=100，栈数组零堆分配）
+    pub bands: [u8; BAND_COUNT],
+    /// 持续音频流检测（过滤单次短促敲键声与自身底噪，仅真实外部音乐/视频触发频谱态）
     pub active: bool,
 }
 
@@ -77,6 +79,10 @@ enum SmtcSignal {
         action: &'static str,
         reply: Sender<bool>,
     },
+    Seek {
+        position_ms: u64,
+        reply: Sender<bool>,
+    },
     Shutdown,
 }
 
@@ -85,6 +91,12 @@ pub struct MusicState {
     pub media_playing: Arc<AtomicBool>,
     /// 窗口可见且未被全屏游戏暂停时为 true；隐藏到托盘或全屏时为 false，自动休眠 WASAPI Loopback
     pub hud_visible: Arc<AtomicBool>,
+    /// 本进程是否正播放细雨/黑胶等专注底噪，避免 WASAPI 环回自激误亮外部频谱
+    pub self_ambience_active: Arc<AtomicBool>,
+    /// 本进程是否开启敲键音效（非静音）
+    pub key_sound_active: Arc<AtomicBool>,
+    /// 最近一次本进程敲键发声的 Unix 毫秒时间戳
+    pub last_key_audio_ms: Arc<AtomicU64>,
     smtc_tx: Mutex<Option<Sender<SmtcSignal>>>,
 }
 
@@ -94,6 +106,9 @@ impl Default for MusicState {
             current_media: Mutex::new(MediaInfoPayload::default()),
             media_playing: Arc::new(AtomicBool::new(false)),
             hud_visible: Arc::new(AtomicBool::new(true)),
+            self_ambience_active: Arc::new(AtomicBool::new(false)),
+            key_sound_active: Arc::new(AtomicBool::new(true)),
+            last_key_audio_ms: Arc::new(AtomicU64::new(0)),
             smtc_tx: Mutex::new(None),
         }
     }
@@ -114,6 +129,31 @@ impl MusicState {
         if tx
             .send(SmtcSignal::Control {
                 action,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx
+            .recv_timeout(Duration::from_millis(1200))
+            .unwrap_or(false)
+    }
+
+    pub fn seek(&self, position_ms: u64) -> bool {
+        let tx = {
+            let Ok(guard) = self.smtc_tx.lock() else {
+                return false;
+            };
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            return false;
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if tx
+            .send(SmtcSignal::Seek {
+                position_ms,
                 reply: reply_tx,
             })
             .is_err()
@@ -376,13 +416,22 @@ fn read_timeline(session: &GlobalSystemMediaTransportControlsSession) -> (u64, u
 }
 
 #[cfg(windows)]
-fn read_is_playing(session: &GlobalSystemMediaTransportControlsSession) -> bool {
-    session
-        .GetPlaybackInfo()
-        .ok()
-        .and_then(|info| info.PlaybackStatus().ok())
+fn read_playback_state(session: &GlobalSystemMediaTransportControlsSession) -> (bool, u32) {
+    let Ok(info) = session.GetPlaybackInfo() else {
+        return (false, 100);
+    };
+    let is_playing = info
+        .PlaybackStatus()
         .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-        .unwrap_or(false)
+        .unwrap_or(false);
+    let rate = info
+        .PlaybackRate()
+        .ok()
+        .and_then(|r| r.Value().ok())
+        .filter(|v| v.is_finite() && *v >= 0.25 && *v <= 4.0)
+        .unwrap_or(1.0);
+    let rate_x100 = (rate * 100.0).round().clamp(25.0, 400.0) as u32;
+    (is_playing, rate_x100)
 }
 
 /// 持有已订阅事件的 SMTC Session 并在切换/退出时自动反注册事件 Token，杜绝 WinRT 回调与线程泄漏
@@ -531,7 +580,6 @@ struct CachedTrackProps {
     cover_data_url: Option<String>,
     cover_retries: u8,
     next_cover_retry_at: Option<Instant>,
-    track_changed_at: Option<Instant>,
     track_changed_wall_ms: u64,
 }
 
@@ -576,7 +624,6 @@ fn refresh_media_props(bound: &BoundSession, props_cache: &mut CachedTrackProps)
         props_cache.track_key = track_key;
         props_cache.cover_data_url = props_opt.as_ref().and_then(read_thumbnail_data_url);
         props_cache.cover_retries = 0;
-        props_cache.track_changed_at = Some(Instant::now());
         props_cache.track_changed_wall_ms = current_unix_ms();
         props_cache.next_cover_retry_at = if props_cache.cover_data_url.is_none() && !title.is_empty()
         {
@@ -644,6 +691,328 @@ fn emit_media_snapshot(
     *last_full = next_full;
 }
 
+/// 业界标准 SMTC 时间轴稳定器（对标 Lyricify Apple Music Timeline Stabilizer + BetterLyrics Sync Threshold）：
+/// 1. 自动识别整数秒截断源（如 Apple Music for Windows 的 1025ms 周期 floor(t) 脉冲）；
+/// 2. 通过区间交集 [epoch_min, epoch_max] 消除 -500ms 系统滞后，并随非整秒脉冲在首次跨秒后自动收敛至 ±15ms 精度；
+/// 3. 内置 Sync Threshold 防抖死区，微小抖动绝不重复推 IPC 造成前端时钟倒退锯齿；
+/// 4. 完整处理暂停冻结、恢复续接、切歌防污染、Seek 瞬时重置与倍速播放。
+#[cfg(windows)]
+#[derive(Default)]
+struct PlaybackClock {
+    track_key: String,
+    track_changed_wall_ms: u64,
+    is_playing: bool,
+    rate_x100: u32,
+    last_raw_pos_ms: u64,
+    last_raw_ut_ms: u64,
+    /// 对外发布的权威锚点位置（毫秒）与权威锚点 Unix 时间戳（毫秒）
+    eff_pos_ms: u64,
+    eff_anchor_ms: u64,
+    initialized: bool,
+    /// 整数秒量化检测与区间交集相位锁相状态
+    quantized_mode: bool,
+    int_sec_streak: u8,
+    epoch_ref_wall_ms: i64,
+    epoch_min_ms: i64,
+    epoch_max_ms: i64,
+    has_epoch_bounds: bool,
+    phase_locked: bool,
+}
+
+#[cfg(windows)]
+impl PlaybackClock {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn clear_epoch_bounds(&mut self) {
+        self.has_epoch_bounds = false;
+        self.phase_locked = false;
+        self.epoch_ref_wall_ms = 0;
+        self.epoch_min_ms = 0;
+        self.epoch_max_ms = 0;
+    }
+
+    fn on_seek(&mut self, position_ms: u64, now_ms: u64) {
+        if self.initialized {
+            self.eff_pos_ms = position_ms;
+            self.eff_anchor_ms = now_ms;
+            self.clear_epoch_bounds();
+        }
+    }
+
+    fn extrapolate_ms(&self, now_ms: u64, duration_ms: u64) -> u64 {
+        let rate = if self.rate_x100 == 0 {
+            1.0
+        } else {
+            self.rate_x100 as f64 / 100.0
+        };
+        let raw = if self.is_playing {
+            let elapsed = now_ms.saturating_sub(self.eff_anchor_ms) as f64;
+            self.eff_pos_ms
+                .saturating_add((elapsed * rate).round() as u64)
+        } else {
+            self.eff_pos_ms
+        };
+        if duration_ms > 0 {
+            raw.min(duration_ms)
+        } else {
+            raw
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update(
+        &mut self,
+        source_app: &str,
+        track_key: &str,
+        track_changed_wall_ms: u64,
+        is_playing: bool,
+        rate_x100: u32,
+        raw_pos_ms: u64,
+        duration_ms: u64,
+        raw_ut_ms: u64,
+        now_ms: u64,
+    ) -> (u64, u64) {
+        let clamp_dur = |ms: u64| -> u64 {
+            if duration_ms > 0 {
+                ms.min(duration_ms)
+            } else {
+                ms
+            }
+        };
+
+        let valid_ut =
+            raw_ut_ms > 1_600_000_000_000 && now_ms.abs_diff(raw_ut_ms) < 12 * 3600 * 1000;
+        let is_apple_music = source_app == "Apple Music";
+
+        // 动态侦测播放源是否处于整数秒量化模式
+        if raw_pos_ms % 1000 != 0 {
+            self.quantized_mode = false;
+            self.int_sec_streak = 0;
+        } else if is_apple_music {
+            self.quantized_mode = true;
+        }
+
+        // 1. 首次接管（可能正好处于某首歌播放中途）
+        if !self.initialized {
+            self.initialized = true;
+            self.track_key = track_key.to_string();
+            self.track_changed_wall_ms = track_changed_wall_ms;
+            self.is_playing = is_playing;
+            self.rate_x100 = rate_x100;
+            self.last_raw_pos_ms = raw_pos_ms;
+            self.last_raw_ut_ms = raw_ut_ms;
+            self.quantized_mode = is_apple_music && raw_pos_ms % 1000 == 0;
+            self.clear_epoch_bounds();
+
+            let max_age = duration_ms.max(600_000);
+            let anchor = if is_playing
+                && valid_ut
+                && now_ms >= raw_ut_ms
+                && (now_ms - raw_ut_ms) <= max_age
+            {
+                raw_ut_ms
+            } else {
+                now_ms
+            };
+
+            // 整数秒量化源在中途接管时，rawPos = floor(realPos)，中值补偿 +500ms 立即消除半秒均值滞后
+            let init_bias = if self.quantized_mode && is_playing && raw_pos_ms > 0 {
+                500
+            } else {
+                0
+            };
+            self.eff_pos_ms = clamp_dur(raw_pos_ms.saturating_add(init_bias));
+            self.eff_anchor_ms = anchor;
+
+            if self.quantized_mode && is_playing && raw_pos_ms > 0 && valid_ut && now_ms.abs_diff(raw_ut_ms) <= 10_000 {
+                self.epoch_ref_wall_ms = raw_ut_ms as i64;
+                self.epoch_min_ms = raw_pos_ms as i64;
+                self.epoch_max_ms = raw_pos_ms as i64 + 1000;
+                self.has_epoch_bounds = true;
+            }
+            return (self.eff_pos_ms, self.eff_anchor_ms);
+        }
+
+        // 2. 切歌：严防上一首歌的旧 TimelineProperties（含旧 Position / 旧 LastUpdatedTime）污染新歌起播
+        if track_key != self.track_key {
+            self.track_key = track_key.to_string();
+            self.track_changed_wall_ms = track_changed_wall_ms;
+            self.is_playing = is_playing;
+            self.rate_x100 = rate_x100;
+            self.last_raw_pos_ms = raw_pos_ms;
+            self.last_raw_ut_ms = raw_ut_ms;
+            self.int_sec_streak = 0;
+            self.quantized_mode = is_apple_music && raw_pos_ms % 1000 == 0;
+            self.clear_epoch_bounds();
+
+            let is_fresh_for_new_track =
+                valid_ut && raw_ut_ms.saturating_add(450) >= track_changed_wall_ms;
+            if is_fresh_for_new_track {
+                let anchor = if is_playing {
+                    raw_ut_ms.min(now_ms)
+                } else {
+                    now_ms
+                };
+                // 刚从 0 秒起播时不加 500ms 偏置；中途切入（>0s）加 500ms 中值补偿
+                let bias = if self.quantized_mode && is_playing && raw_pos_ms >= 1000 {
+                    500
+                } else {
+                    0
+                };
+                self.eff_pos_ms = clamp_dur(raw_pos_ms.saturating_add(bias));
+                self.eff_anchor_ms = anchor;
+                if self.quantized_mode && is_playing {
+                    self.epoch_ref_wall_ms = anchor as i64;
+                    self.epoch_min_ms = raw_pos_ms as i64;
+                    self.epoch_max_ms = raw_pos_ms as i64 + 1000;
+                    self.has_epoch_bounds = true;
+                }
+            } else {
+                // 旧歌残留时间轴未刷新前强制归零，等待新歌首次真实 TimelineProperties 校准
+                self.eff_pos_ms = 0;
+                self.eff_anchor_ms = now_ms;
+            }
+            return (self.eff_pos_ms, self.eff_anchor_ms);
+        }
+
+        // 3. 同一首歌：先推算当前已发布时钟延续至今的精确预测位置
+        let prev_est_ms = self.extrapolate_ms(now_ms, duration_ms);
+
+        // 若倍速发生变化，立即在当前预测位置重锚
+        if rate_x100 != self.rate_x100 {
+            self.rate_x100 = rate_x100;
+            self.eff_pos_ms = prev_est_ms;
+            self.eff_anchor_ms = now_ms;
+            self.clear_epoch_bounds();
+        }
+
+        let raw_changed = raw_pos_ms != self.last_raw_pos_ms || raw_ut_ms != self.last_raw_ut_ms;
+        let stale_before_switch =
+            valid_ut && raw_ut_ms.saturating_add(450) < self.track_changed_wall_ms;
+
+        // 暂停 <-> 播放状态切换
+        if is_playing != self.is_playing {
+            self.is_playing = is_playing;
+            self.clear_epoch_bounds();
+            if raw_changed && !stale_before_switch {
+                self.last_raw_pos_ms = raw_pos_ms;
+                self.last_raw_ut_ms = raw_ut_ms;
+                let trusted_anchor = if valid_ut && now_ms.abs_diff(raw_ut_ms) <= 10_000 {
+                    raw_ut_ms.min(now_ms)
+                } else {
+                    now_ms
+                };
+                let bias = if self.quantized_mode && is_playing && raw_pos_ms >= 1000 {
+                    // 恢复播放若 rawPos 与暂停冻结值落入同一整秒，沿用冻结的亚秒小数部分，否则给中值 500ms
+                    if prev_est_ms / 1000 == raw_pos_ms / 1000 {
+                        prev_est_ms % 1000
+                    } else {
+                        500
+                    }
+                } else {
+                    0
+                };
+                self.eff_pos_ms = clamp_dur(raw_pos_ms.saturating_add(bias));
+                self.eff_anchor_ms = if is_playing { trusted_anchor } else { now_ms };
+            } else {
+                // 许多 Windows 播放器暂停/恢复时不刷新 LastUpdatedTime，直接精准冻结或无漂移续接
+                self.eff_pos_ms = prev_est_ms;
+                self.eff_anchor_ms = now_ms;
+            }
+            return (self.eff_pos_ms, self.eff_anchor_ms);
+        }
+
+        if raw_changed && !stale_before_switch {
+            let prev_raw_pos = self.last_raw_pos_ms;
+            self.last_raw_pos_ms = raw_pos_ms;
+            self.last_raw_ut_ms = raw_ut_ms;
+
+            if raw_pos_ms % 1000 == 0 && raw_pos_ms > prev_raw_pos && raw_pos_ms - prev_raw_pos <= 2000 {
+                self.int_sec_streak = self.int_sec_streak.saturating_add(1);
+                if self.int_sec_streak >= 2 {
+                    self.quantized_mode = true;
+                }
+            }
+
+            if !is_playing {
+                // 暂停状态下用户手动拖进度条：立即同步显示位置
+                self.eff_pos_ms = clamp_dur(raw_pos_ms);
+                self.eff_anchor_ms = now_ms;
+                self.clear_epoch_bounds();
+                return (self.eff_pos_ms, self.eff_anchor_ms);
+            }
+
+            let sample_wall = if valid_ut && now_ms.abs_diff(raw_ut_ms) <= 10_000 {
+                raw_ut_ms.min(now_ms)
+            } else {
+                now_ms
+            };
+
+            if self.quantized_mode && rate_x100 == 100 {
+                // ===== 整数秒量化源：带宽容度锁定机制的区间交集相位锁相器 =====
+                let mut is_true_seek = false;
+                if !self.has_epoch_bounds {
+                    self.epoch_ref_wall_ms = sample_wall as i64;
+                    self.epoch_min_ms = raw_pos_ms as i64;
+                    self.epoch_max_ms = raw_pos_ms as i64 + 1000;
+                    self.has_epoch_bounds = true;
+                    self.phase_locked = false;
+                } else {
+                    let t = (sample_wall as i64) - self.epoch_ref_wall_ms;
+                    let cand_min = (raw_pos_ms as i64) - t;
+                    let cand_max = (raw_pos_ms as i64 + 1000) - t;
+                    let next_min = self.epoch_min_ms.max(cand_min);
+                    let next_max = self.epoch_max_ms.min(cand_max);
+
+                    if next_min <= next_max + 220 {
+                        // 合法交集（放宽 220ms Windows 调度抖动容差，杜绝误判 Seek 导致锯齿重置）
+                        if !self.phase_locked {
+                            self.epoch_min_ms = next_min;
+                            self.epoch_max_ms = next_max.max(next_min + 40);
+                            if self.epoch_max_ms - self.epoch_min_ms <= 140 {
+                                // 相位已收敛至 ±70ms 内，直接锁相冻结，本曲剩余播放期间零抖动！
+                                self.phase_locked = true;
+                            }
+                        }
+                    } else {
+                        // 与可行区间严重偏离（>220ms）-> 明确的用户 Seek 或严重卡顿，重置锁相区间
+                        is_true_seek = true;
+                        self.epoch_ref_wall_ms = sample_wall as i64;
+                        self.epoch_min_ms = raw_pos_ms as i64;
+                        self.epoch_max_ms = raw_pos_ms as i64 + 1000;
+                        self.phase_locked = false;
+                    }
+                }
+
+                let epoch_est = (self.epoch_min_ms + self.epoch_max_ms) / 2;
+                let t_now = (now_ms as i64) - self.epoch_ref_wall_ms;
+                let est_now_ms = clamp_dur((t_now + epoch_est).max(0) as u64);
+
+                // Sync Threshold：真 Seek 立即同步；常规收敛仅在误差 >= 200ms 时修正一次，彻底告别反复微调抖动
+                if is_true_seek || est_now_ms.abs_diff(prev_est_ms) >= 200 {
+                    self.eff_pos_ms = est_now_ms;
+                    self.eff_anchor_ms = now_ms;
+                }
+            } else {
+                // ===== 毫秒级高精度源（Spotify / 浏览器 / 专业播放器）：300ms Sync Threshold 防抖 =====
+                let rate = rate_x100 as f64 / 100.0;
+                let sample_elapsed = now_ms.saturating_sub(sample_wall) as f64;
+                let sample_now_ms =
+                    clamp_dur(raw_pos_ms.saturating_add((sample_elapsed * rate).round() as u64));
+
+                if sample_now_ms.abs_diff(prev_est_ms) >= 300 {
+                    self.eff_pos_ms = clamp_dur(raw_pos_ms);
+                    self.eff_anchor_ms = sample_wall;
+                }
+            }
+        }
+
+        (self.eff_pos_ms, self.eff_anchor_ms)
+    }
+}
+
 #[cfg(windows)]
 fn run_smtc_event_loop(
     app: AppHandle,
@@ -656,6 +1025,7 @@ fn run_smtc_event_loop(
     let mut bound_mgr: Option<BoundManager> = None;
     let mut bound_session: Option<BoundSession> = None;
     let mut props_cache = CachedTrackProps::default();
+    let mut clock = PlaybackClock::default();
     let mut last_emitted = MediaInfoPayload::default();
 
     let mut sessions_dirty = true;
@@ -669,7 +1039,7 @@ fn run_smtc_event_loop(
             if bound_mgr.is_none() {
                 match rx.recv_timeout(Duration::from_secs(3)) {
                     Ok(SmtcSignal::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Ok(SmtcSignal::Control { reply, .. }) => {
+                    Ok(SmtcSignal::Control { reply, .. }) | Ok(SmtcSignal::Seek { reply, .. }) => {
                         let _ = reply.send(false);
                     }
                     _ => {}
@@ -702,6 +1072,7 @@ fn run_smtc_event_loop(
                             // 先释放旧会话事件订阅，再绑定新会话
                             drop(bound_session.take());
                             props_cache = CachedTrackProps::default();
+                            clock.reset();
                             bound_session = Some(BoundSession::bind(candidate, &tx));
                             props_dirty = true;
                             state_dirty = true;
@@ -711,6 +1082,7 @@ fn run_smtc_event_loop(
                         if bound_session.is_some() {
                             bound_session = None;
                             props_cache = CachedTrackProps::default();
+                            clock.reset();
                         }
                         emit_media_snapshot(&app, &state, &mut last_emitted, MediaInfoPayload::default());
                         props_dirty = false;
@@ -721,6 +1093,7 @@ fn run_smtc_event_loop(
                         bound_session = None;
                         bound_mgr = None;
                         props_cache = CachedTrackProps::default();
+                        clock.reset();
                         emit_media_snapshot(&app, &state, &mut last_emitted, MediaInfoPayload::default());
                         continue;
                     }
@@ -746,19 +1119,20 @@ fn run_smtc_event_loop(
 
             if state_dirty {
                 state_dirty = false;
-                let is_playing = read_is_playing(&bs.session);
-                let (mut position_ms, duration_ms, mut anchor_wall_ms) = read_timeline(&bs.session);
-
-                // 切歌防跳帧护栏：切歌后 750ms 内若 SMTC 时间轴尚未刷新（仍携带上一首歌的旧进度 > 12s），暂归零防止闪现尾句
-                if let Some(changed_at) = props_cache.track_changed_at {
-                    if changed_at.elapsed() < Duration::from_millis(750)
-                        && position_ms > 12_000
-                        && anchor_wall_ms.saturating_add(1500) < props_cache.track_changed_wall_ms
-                    {
-                        position_ms = 0;
-                        anchor_wall_ms = current_unix_ms();
-                    }
-                }
+                let (is_playing, playback_rate_x100) = read_playback_state(&bs.session);
+                let (raw_pos_ms, duration_ms, raw_ut_ms) = read_timeline(&bs.session);
+                let now_wall = current_unix_ms();
+                let (position_ms, anchor_wall_ms) = clock.update(
+                    &bs.source_app,
+                    &props_cache.track_key,
+                    props_cache.track_changed_wall_ms,
+                    is_playing,
+                    playback_rate_x100,
+                    raw_pos_ms,
+                    duration_ms,
+                    raw_ut_ms,
+                    now_wall,
+                );
 
                 let next = MediaInfoPayload {
                     title: props_cache.title.clone(),
@@ -770,6 +1144,7 @@ fn run_smtc_event_loop(
                     position_ms,
                     duration_ms,
                     anchor_wall_ms,
+                    playback_rate_x100,
                     cover_data_url: props_cache.cover_data_url.clone(),
                     cover_unchanged: false,
                 };
@@ -777,11 +1152,13 @@ fn run_smtc_event_loop(
             }
         }
 
-        // 4. 完全事件阻塞等待：平时 0% CPU 休眠；仅在封面延迟补拉或 8 秒低频健康检查时唤醒
+        // 4. 事件阻塞等待：播放中每 2.5s 做一次本地轻量时间轴校准（捕捉不主动触发 TimelinePropertiesChanged 的播放器拖进度/缓冲），静止时 8s 低频休眠
         let wait_dur = if let Some(retry_at) = props_cache.next_cover_retry_at {
             retry_at
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(80))
+        } else if last_emitted.is_playing && bound_session.is_some() {
+            Duration::from_millis(2500)
         } else {
             Duration::from_secs(8)
         };
@@ -825,6 +1202,40 @@ fn run_smtc_event_loop(
                             _ => Ok(false),
                         };
                         res.unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    let _ = reply.send(ok);
+                    state_dirty = true;
+                }
+                SmtcSignal::Seek { position_ms, reply } => {
+                    let ok = if let Some(ref bs) = bound_session {
+                        let (start_ticks, end_ticks) = bs
+                            .session
+                            .GetTimelineProperties()
+                            .ok()
+                            .map(|tl| {
+                                let s = tl.StartTime().map(|t| t.Duration.max(0)).unwrap_or(0);
+                                let e = tl.EndTime().map(|t| t.Duration.max(0)).unwrap_or(0);
+                                (s, e)
+                            })
+                            .unwrap_or((0, 0));
+                        let req_ticks = start_ticks
+                            .saturating_add((position_ms as i64).saturating_mul(10_000));
+                        let clamped = if end_ticks > start_ticks {
+                            req_ticks.clamp(start_ticks, end_ticks)
+                        } else {
+                            req_ticks.max(0)
+                        };
+                        let res = bs
+                            .session
+                            .TryChangePlaybackPositionAsync(clamped)
+                            .and_then(|op| op.get())
+                            .unwrap_or(false);
+                        if res {
+                            clock.on_seek(position_ms, current_unix_ms());
+                        }
+                        res
                     } else {
                         false
                     };
@@ -935,17 +1346,38 @@ fn compute_log_spectrum(
 }
 
 #[cfg(windows)]
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+unsafe fn read_endpoint_id(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<String> {
+    let id_ptr = device.GetId().ok()?;
+    let text = id_ptr.to_string().ok();
+    CoTaskMemFree(Some(id_ptr.0 as *const c_void));
+    text
+}
+
+#[cfg(windows)]
 fn run_wasapi_loopback_session(
     app: &AppHandle,
-    media_playing: &Arc<AtomicBool>,
-    hud_visible: &Arc<AtomicBool>,
-) -> Result<(), String> {
+    state: &Arc<MusicState>,
+) -> Result<bool, String> {
+    let media_playing = &state.media_playing;
+    let hud_visible = &state.hud_visible;
+    let self_ambience_active = &state.self_ambience_active;
+    let last_key_audio_ms = &state.last_key_audio_ms;
+
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
         let device = enumerator
             .GetDefaultAudioEndpoint(eRender, eConsole)
             .map_err(|e| e.to_string())?;
+        let active_device_id = read_endpoint_id(&device);
         let audio_client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
             .map_err(|e| e.to_string())?;
@@ -995,6 +1427,7 @@ fn run_wasapi_loopback_session(
         let mut active_streak: u32 = 0;
         let mut silent_streak: u32 = 0;
         let mut was_streaming = false;
+        let mut device_check_tick: u32 = 0;
 
         loop {
             // 窗口隐藏到托盘或全屏游戏时，彻底停止并释放 WASAPI 捕获会话，实现 0% 音频线程占用
@@ -1003,13 +1436,25 @@ fn run_wasapi_loopback_session(
                     let _ = app.emit(
                         "audio-spectrum",
                         AudioSpectrumPayload {
-                            bands: vec![0; BAND_COUNT],
+                            bands: [0; BAND_COUNT],
                             active: false,
                         },
                     );
                 }
                 let _ = audio_client.Stop();
-                return Ok(());
+                return Ok(false);
+            }
+
+            // 周期性比对系统默认音频输出设备 ID：切蓝牙耳机/拔插扬声器时自动热重连，杜绝频谱假死
+            device_check_tick = device_check_tick.wrapping_add(1);
+            if device_check_tick % 55 == 0 {
+                if let Ok(cur_dev) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+                    let cur_id = read_endpoint_id(&cur_dev);
+                    if cur_id != active_device_id {
+                        let _ = audio_client.Stop();
+                        return Ok(true);
+                    }
+                }
             }
 
             // 静默且未放歌时自动降频至 120ms 轮询，减少 CPU 唤醒；有声时恢复 30ms 流畅度
@@ -1088,8 +1533,16 @@ fn run_wasapi_loopback_session(
                 0.0
             };
 
+            let smtc_playing = media_playing.load(Ordering::Relaxed);
+            // 防自激保护：无外部 SMTC 播放时，屏蔽本进程自身细雨/黑胶底噪与连续高速敲键混响，避免误亮频谱和误触发爵士避让
+            let own_ambience = self_ambience_active.load(Ordering::Relaxed);
+            let recent_own_key = !smtc_playing
+                && now_unix_ms().saturating_sub(last_key_audio_ms.load(Ordering::Relaxed)) < 480;
+
             if rms > 0.0022 {
-                active_streak = active_streak.saturating_add(1);
+                if smtc_playing || (!own_ambience && (!recent_own_key || was_streaming)) {
+                    active_streak = active_streak.saturating_add(1);
+                }
                 silent_streak = 0;
             } else {
                 silent_streak = silent_streak.saturating_add(1);
@@ -1098,8 +1551,8 @@ fn run_wasapi_loopback_session(
                 }
             }
 
-            let smtc_playing = media_playing.load(Ordering::Relaxed);
-            let stream_active = (smtc_playing && silent_streak < 18) || active_streak >= 12;
+            let stream_active =
+                (smtc_playing && silent_streak < 18) || (!own_ambience && active_streak >= 12);
 
             if !stream_active {
                 if was_streaming {
@@ -1108,7 +1561,7 @@ fn run_wasapi_loopback_session(
                     let _ = app.emit(
                         "audio-spectrum",
                         AudioSpectrumPayload {
-                            bands: vec![0; BAND_COUNT],
+                            bands: [0; BAND_COUNT],
                             active: false,
                         },
                     );
@@ -1127,7 +1580,7 @@ fn run_wasapi_loopback_session(
             let frame_peak = raw.iter().copied().fold(0.001f32, f32::max);
             auto_gain = (auto_gain * 0.96 + frame_peak.max(0.08) * 0.04).clamp(0.08, 0.95);
 
-            let mut bands = Vec::with_capacity(BAND_COUNT);
+            let mut bands = [0u8; BAND_COUNT];
             for i in 0..BAND_COUNT {
                 let norm = (raw[i] / (auto_gain * 1.15)).clamp(0.0, 1.0);
                 let prev = smooth[i];
@@ -1137,7 +1590,7 @@ fn run_wasapi_loopback_session(
                     prev * 0.74 + norm * 0.26
                 };
                 smooth[i] = next;
-                bands.push((next * 100.0).round().clamp(0.0, 100.0) as u8);
+                bands[i] = (next * 100.0).round().clamp(0.0, 100.0) as u8;
             }
 
             let _ = app.emit(
@@ -1151,29 +1604,31 @@ fn run_wasapi_loopback_session(
     }
 }
 
-/// 启动 WASAPI Loopback 实时频谱守护线程（支持拔插耳机自动重连 + 隐藏/全屏时自动休眠释放句柄）
+/// 启动 WASAPI Loopback 实时频谱守护线程（支持切耳机热重连 + 自身音效防自激 + 隐藏/全屏休眠）
 pub fn spawn_wasapi_spectrum(app: AppHandle, state: Arc<MusicState>) {
     #[cfg(windows)]
     {
-        let media_playing = Arc::clone(&state.media_playing);
-        let hud_visible = Arc::clone(&state.hud_visible);
         std::thread::Builder::new()
             .name("key-combo-wasapi".into())
             .spawn(move || {
                 let _com = ComGuard::init_mta();
                 loop {
-                    if !hud_visible.load(Ordering::Relaxed) {
+                    if !state.hud_visible.load(Ordering::Relaxed) {
                         std::thread::sleep(Duration::from_millis(250));
                         continue;
                     }
-                    match run_wasapi_loopback_session(&app, &media_playing, &hud_visible) {
-                        Ok(()) => {
+                    match run_wasapi_loopback_session(&app, &state) {
+                        Ok(true) => {
+                            // 检测到系统默认播放设备切换（如连接蓝牙耳机），立即热重连
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
+                        Ok(false) => {
                             // 因隐藏主动退出时短睡后检查可见性
                             std::thread::sleep(Duration::from_millis(250));
                         }
                         Err(_) => {
-                            // 音频设备切换/拔插耳机时退避 2 秒重连
-                            std::thread::sleep(Duration::from_secs(2));
+                            // 音频设备重置时退避 1.5 秒重连
+                            std::thread::sleep(Duration::from_millis(1500));
                         }
                     }
                 }

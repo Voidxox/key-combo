@@ -19,6 +19,8 @@ const wave = new Float32Array(SAMPLES);
 const targetBands = new Float32Array(BANDS);
 const smoothBands = new Float32Array(BANDS);
 const peakCaps = new Float32Array(BANDS);
+const peakVel = new Float32Array(BANDS);
+const peakHold = new Uint8Array(BANDS);
 
 let spectrumActive = false;
 let targetImpulse = 0;
@@ -27,6 +29,30 @@ let currentVal = 0;
 let rafId = 0;
 let frameCount = 0;
 let resizeObserver: ResizeObserver | null = null;
+let cachedCtx: CanvasRenderingContext2D | null = null;
+let cachedW = 0;
+let cachedH = 0;
+let cachedGradKey = "";
+let cachedBarGrad: CanvasGradient | null = null;
+let cachedMirrorGrad: CanvasGradient | null = null;
+
+function syncCanvasMetrics() {
+  const canvas = canvasRef.value;
+  if (!canvas) return;
+  cachedW = canvas.clientWidth;
+  cachedH = canvas.clientHeight;
+  if (!cachedCtx) {
+    cachedCtx = canvas.getContext("2d");
+  }
+  const dpr = window.devicePixelRatio || 1;
+  const bw = Math.round(cachedW * dpr);
+  const bh = Math.round(cachedH * dpr);
+  if (bw > 0 && bh > 0 && (canvas.width !== bw || canvas.height !== bh)) {
+    canvas.width = bw;
+    canvas.height = bh;
+    cachedGradKey = "";
+  }
+}
 
 interface Spark {
   x: number;
@@ -102,9 +128,12 @@ function draw() {
   const canvas = canvasRef.value;
   if (!canvas) return;
 
+  if (cachedW <= 0 || cachedH <= 0 || !cachedCtx) {
+    syncCanvasMetrics();
+  }
   const dpr = window.devicePixelRatio || 1;
-  const w = canvas.clientWidth;
-  const h = canvas.clientHeight;
+  const w = cachedW;
+  const h = cachedH;
   let needsNextFrame = false;
 
   if (w > 0 && h > 0) {
@@ -113,6 +142,7 @@ function draw() {
     if (canvas.width !== bw || canvas.height !== bh) {
       canvas.width = bw;
       canvas.height = bh;
+      cachedGradKey = "";
     }
 
     const force = (targetImpulse - currentVal) * 0.34;
@@ -150,10 +180,15 @@ function draw() {
       const prev = smoothBands[i];
       smoothBands[i] = target > prev ? prev + (target - prev) * 0.42 : prev + (target - prev) * 0.16;
       if (smoothBands[i] < 0.002 && !spectrumActive) smoothBands[i] = 0;
-      if (smoothBands[i] > peakCaps[i]) {
+      if (smoothBands[i] >= peakCaps[i]) {
         peakCaps[i] = smoothBands[i];
+        peakVel[i] = 0;
+        peakHold[i] = 9; // 悬停 9 帧后模拟真实重力缓落，呈现专业录音室电平表手感
+      } else if (peakHold[i] > 0) {
+        peakHold[i]--;
       } else {
-        peakCaps[i] = Math.max(0, peakCaps[i] - 0.012);
+        peakVel[i] = Math.min(0.036, peakVel[i] + 0.0014);
+        peakCaps[i] = Math.max(0, peakCaps[i] - peakVel[i]);
       }
       avgEnergy += smoothBands[i];
       if (smoothBands[i] > 0.015 || peakCaps[i] > 0.02) {
@@ -162,7 +197,7 @@ function draw() {
     }
     avgEnergy /= BANDS;
 
-    const ctx = canvas.getContext("2d");
+    const ctx = cachedCtx;
     if (ctx) {
       ctx.save();
       ctx.scale(dpr, dpr);
@@ -173,12 +208,32 @@ function draw() {
       const padX = 3;
       const innerW = Math.max(10, w - padX * 2);
 
-      // 1. 音乐可视化层（3 种硬件形态：精密柱状 / 镜像声波 / 复古示波）
+      // 渐变对象仅在主色或画布高度变化时重建，消除 60fps 每帧新建 CanvasGradient
+      const gradKey = `${props.accentHex}:${h}`;
+      if (gradKey !== cachedGradKey) {
+        cachedGradKey = gradKey;
+        const bg = ctx.createLinearGradient(0, h - 3, 0, 3);
+        bg.addColorStop(0, `${props.accentHex}44`);
+        bg.addColorStop(0.55, `${props.accentHex}cc`);
+        bg.addColorStop(1, props.accentHex);
+        cachedBarGrad = bg;
+
+        const midY = h * 0.5;
+        const maxHalfH = h * 0.43;
+        const mg = ctx.createLinearGradient(0, midY - maxHalfH, 0, midY + maxHalfH);
+        mg.addColorStop(0, `${props.accentHex}66`);
+        mg.addColorStop(0.5, props.accentHex);
+        mg.addColorStop(1, `${props.accentHex}66`);
+        cachedMirrorGrad = mg;
+      }
+
+      // 1. 音乐可视化层（3 种硬件形态：精密渐变柱状 / 镜像声学丝带 / 双层辉光示波）
       if (spectrumActive || anyBandEnergy) {
         if (mode === "bars") {
           const gap = 2;
           const barW = Math.max(2, (innerW - gap * (BANDS - 1)) / BANDS);
           const maxBarH = h - 6;
+          const barGrad = cachedBarGrad ?? props.accentHex;
 
           for (let i = 0; i < BANDS; i++) {
             const val = smoothBands[i];
@@ -186,20 +241,22 @@ function draw() {
             const bx = padX + i * (barW + gap);
             const by = h - 3 - bh;
 
-            ctx.globalAlpha = 0.28 + val * 0.62;
-            ctx.fillStyle = props.accentHex;
+            ctx.globalAlpha = 0.45 + val * 0.55;
+            ctx.fillStyle = barGrad;
             ctx.beginPath();
             ctx.roundRect(bx, by, barW, bh, Math.min(2, barW / 2));
             ctx.fill();
 
-            const capY = h - 3 - Math.max(2, peakCaps[i] * maxBarH) - 1.5;
-            ctx.globalAlpha = peakCaps[i] > 0.04 ? 0.85 : 0.2;
+            const capY = h - 3 - Math.max(2, peakCaps[i] * maxBarH) - 1.8;
+            ctx.globalAlpha = peakCaps[i] > 0.04 ? 0.88 : 0.16;
             ctx.fillStyle = isLight ? "#18181b" : "#fafafa";
-            ctx.fillRect(bx, Math.max(2, capY), barW, 1.5);
+            ctx.beginPath();
+            ctx.roundRect(bx, Math.max(2, capY), barW, 1.6, 0.8);
+            ctx.fill();
           }
           ctx.globalAlpha = 1;
         } else if (mode === "mirror") {
-          // 中心对称镜像声波（OP-1 / Apple Music 磁带美学）
+          // 中心对称镜像声学丝带（OP-1 / Apple Music 磁带美学）
           const gap = 2.5;
           const barW = Math.max(2, (innerW - gap * (BANDS - 1)) / BANDS);
           const midY = h * 0.5;
@@ -212,44 +269,55 @@ function draw() {
           ctx.lineTo(w - padX, Math.round(midY) + 0.5);
           ctx.stroke();
 
+          const mirrorGrad = cachedMirrorGrad ?? props.accentHex;
+
           for (let i = 0; i < BANDS; i++) {
-            // 从中心向外对称映射频率能量，视觉更聚焦饱满
             const mirrorIdx = Math.abs(i - (BANDS - 1) / 2) * 1.9;
             const bandIdx = Math.min(BANDS - 1, Math.floor(mirrorIdx));
             const val = smoothBands[bandIdx];
             const halfH = Math.max(1.5, val * maxHalfH);
             const bx = padX + i * (barW + gap);
 
-            ctx.globalAlpha = 0.35 + val * 0.62;
-            ctx.fillStyle = props.accentHex;
+            ctx.globalAlpha = 0.42 + val * 0.58;
+            ctx.fillStyle = mirrorGrad;
             ctx.beginPath();
             ctx.roundRect(bx, midY - halfH, barW, halfH * 2, Math.min(2, barW / 2));
             ctx.fill();
           }
           ctx.globalAlpha = 1;
         } else {
-          // 复古示波器：根据实时频谱包络合成流动的正弦共振波
+          // 双层辉光复古示波器：底层柔光扩散 + 顶层利落主波
           const midY = h * 0.5;
-          ctx.strokeStyle = props.accentHex;
-          ctx.lineWidth = 1.85;
+          const phaseBase = frameCount * 0.14;
+          const buildWavePath = () => {
+            ctx.beginPath();
+            for (let i = 0; i < SAMPLES; i++) {
+              const t = i / (SAMPLES - 1);
+              const x = padX + t * innerW;
+              const bIdx = Math.min(BANDS - 1, Math.floor(t * BANDS));
+              const env = Math.sin(t * Math.PI);
+              const musicAmp =
+                (smoothBands[bIdx] * 0.72 + avgEnergy * 0.28) *
+                Math.sin(t * Math.PI * 6 + phaseBase) *
+                env;
+              const totalAmp = Math.max(-1, Math.min(1, musicAmp + wave[i] * 0.65));
+              const y = midY - totalAmp * (h * 0.42);
+              if (i === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+          };
+
           ctx.lineJoin = "round";
           ctx.lineCap = "round";
-          ctx.beginPath();
-          const phaseBase = frameCount * 0.14;
-          for (let i = 0; i < SAMPLES; i++) {
-            const t = i / (SAMPLES - 1);
-            const x = padX + t * innerW;
-            const bIdx = Math.min(BANDS - 1, Math.floor(t * BANDS));
-            const env = Math.sin(t * Math.PI);
-            const musicAmp =
-              (smoothBands[bIdx] * 0.72 + avgEnergy * 0.28) *
-              Math.sin(t * Math.PI * 6 + phaseBase) *
-              env;
-            const totalAmp = Math.max(-1, Math.min(1, musicAmp + wave[i] * 0.65));
-            const y = midY - totalAmp * (h * 0.42);
-            if (i === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
-          }
+          ctx.globalAlpha = isLight ? 0.22 : 0.3;
+          ctx.strokeStyle = props.accentHex;
+          ctx.lineWidth = 4.2;
+          buildWavePath();
+          ctx.stroke();
+
+          ctx.globalAlpha = 1;
+          ctx.lineWidth = 1.75;
+          buildWavePath();
           ctx.stroke();
         }
       }
@@ -301,6 +369,14 @@ function draw() {
         if (!spectrumActive && !anyBandEnergy) {
           const headX = w - 3;
           const headY = midY - Math.max(-1, Math.min(1, wave[SAMPLES - 1])) * (h * 0.38);
+          if (props.active) {
+            ctx.globalAlpha = isLight ? 0.25 : 0.34;
+            ctx.fillStyle = props.accentHex;
+            ctx.beginPath();
+            ctx.arc(headX, headY, 5.2, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.globalAlpha = 1;
+          }
           ctx.fillStyle = props.active
             ? isLight
               ? props.accentHex
@@ -360,8 +436,10 @@ watch(
 
 onMounted(() => {
   document.addEventListener("visibilitychange", onVisibilityChange);
+  syncCanvasMetrics();
   if (canvasRef.value && typeof ResizeObserver !== "undefined") {
     resizeObserver = new ResizeObserver(() => {
+      syncCanvasMetrics();
       scheduleFrame();
     });
     resizeObserver.observe(canvasRef.value);
@@ -376,6 +454,9 @@ onBeforeUnmount(() => {
     resizeObserver.disconnect();
     resizeObserver = null;
   }
+  cachedCtx = null;
+  cachedBarGrad = null;
+  cachedMirrorGrad = null;
 });
 </script>
 

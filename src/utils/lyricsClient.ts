@@ -29,6 +29,7 @@ export interface LyricCandidate {
   id: string;
   source: LyricSourceKind;
   label: string; // 例如："网易云 · 逐字" / "LRCLIB · 精准"
+  detail?: string; // 匹配曲名与时长误差信息，方便换词确认
   hasWordSync: boolean;
   lines: LyricLine[];
 }
@@ -58,8 +59,9 @@ export interface LyricSnapshot {
   words?: LyricWord[];
 }
 
-const CACHE_KEY = "keycombo:lrcCache:v5";
+const CACHE_KEY = "keycombo:lrcCache:v7";
 const OFFSET_KEY = "keycombo:lrcOffset:v1";
+const PLAYER_OFFSET_KEY = "keycombo:playerOffset:v1";
 const CHOICE_KEY = "keycombo:lrcChoice:v1";
 const MAX_MEM_ENTRIES = 40;
 const MAX_STORAGE_ENTRIES = 30;
@@ -211,9 +213,39 @@ export function setTrackLyricOffset(title: string, artist: string, offsetSecs: n
     if (Math.abs(offsetSecs) < 0.01) {
       delete map[k];
     } else {
-      map[k] = Math.round(offsetSecs * 10) / 10;
+      map[k] = Math.round(offsetSecs * 100) / 100;
     }
     localStorage.setItem(OFFSET_KEY, JSON.stringify(map));
+  } catch {
+    // ignore
+  }
+}
+
+/** 按播放器记忆全局同步校准偏移（一次性补偿蓝牙耳机延迟或特定播放器管线延迟） */
+export function getPlayerLyricOffset(sourceApp: string): number {
+  const key = sourceApp.trim() || "default";
+  try {
+    const raw = localStorage.getItem(PLAYER_OFFSET_KEY);
+    if (!raw) return 0;
+    const map = JSON.parse(raw) as Record<string, number>;
+    const v = map[key];
+    return Number.isFinite(v) ? v : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setPlayerLyricOffset(sourceApp: string, offsetSecs: number) {
+  const key = sourceApp.trim() || "default";
+  try {
+    const raw = localStorage.getItem(PLAYER_OFFSET_KEY);
+    const map: Record<string, number> = raw ? (JSON.parse(raw) as Record<string, number>) : {};
+    if (Math.abs(offsetSecs) < 0.01) {
+      delete map[key];
+    } else {
+      map[key] = Math.round(offsetSecs * 100) / 100;
+    }
+    localStorage.setItem(PLAYER_OFFSET_KEY, JSON.stringify(map));
   } catch {
     // ignore
   }
@@ -246,6 +278,27 @@ export function setTrackLyricChoice(title: string, artist: string, candidateId: 
   } catch {
     // ignore
   }
+}
+
+/** 将用户手动搜词或显式选定的候选列表永久回写绑定至原曲缓存，切歌回来无需重搜 */
+export function pinTrackLyricCandidates(
+  title: string,
+  artist: string,
+  candidates: LyricCandidate[],
+  preferredId?: string
+) {
+  const t = title.trim();
+  if (!t || candidates.length === 0) return;
+  loadCacheFromStorage();
+  const key = trackCacheKey(t, artist);
+  let ordered = candidates;
+  if (preferredId) {
+    const idx = candidates.findIndex((c) => c.id === preferredId);
+    if (idx > 0) {
+      ordered = [candidates[idx], ...candidates.slice(0, idx), ...candidates.slice(idx + 1)];
+    }
+  }
+  saveCacheToStorage(key, { status: "matched", candidates: ordered });
 }
 
 /** 识别片头制作人/版权声明行（避免前奏被 20 秒版权信息霸屏，保留干净前奏倒计时） */
@@ -305,11 +358,11 @@ function parsePlainLrcEntries(lrc: string): { time: number; text: string }[] {
   return out;
 }
 
-/** 解析网易云 YRC 真逐字歌词：[lineStartMs,lineDurMs](wordStartMs,wordDurMs,0)字... */
+/** 解析网易云 YRC 真逐字歌词：[lineStartMs,lineDurMs](wordStartMs,wordDurMs,0)字...（兼容歌词内普通圆括号） */
 export function parseYrc(yrc: string, tlyric?: string): LyricLine[] {
   const lines: LyricLine[] = [];
   const lineHeadRe = /^\[(\d+),(\d+)\](.+)$/;
-  const wordRe = /\((\d+),(\d+),\d+\)([^(]*)/g;
+  const wordRe = /\((\d+),(\d+),\d+\)((?:(?!\(\d+,\d+,\d+\)).)*)/g;
 
   for (const rawLine of yrc.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
@@ -450,9 +503,9 @@ export function parseLrc(lrc: string, tlyric?: string): LyricLine[] {
 
 function cleanQueryToken(str: string): string {
   return str
-    .replace(/\s*-\s*(?:Single|EP|Live|Remaster(?:ed)?|伴奏|纯音乐)$/i, "")
+    .replace(/\s*-\s*(?:Single|EP|Live|Remaster(?:ed)?|Topic|Official\s*(?:Audio|Video|MV)|伴奏|纯音乐)$/i, "")
     .replace(
-      /\s*[\(\[（【《][^)\]）】》]*(?:feat\.|ft\.|live|remaster|version|deluxe|bonus|remix|apple music|dolby|现场|伴奏|纯音乐|主题曲|插曲|片尾曲|片头曲|电视剧|电影|原声|官方|完整版)[^)\]）】》]*[\)\]）】》]/gi,
+      /\s*[\(\[（【《][^)\]）】》]*(?:feat\.|ft\.|live|remaster|version|deluxe|bonus|remix|explicit|clean|official|audio|video|mv|lyric|apple music|dolby|现场|伴奏|纯音乐|主题曲|插曲|片尾曲|片头曲|电视剧|电影|原声|官方|完整版)[^)\]）】》]*[\)\]）】》]/gi,
       ""
     )
     .trim();
@@ -510,9 +563,19 @@ interface NeteaseRawCandidate {
   name: string;
   artist: string;
   durationSecs: number;
+  matchScore: number;
   yrc: string;
   lrc: string;
   tlyric: string;
+}
+
+function formatCandidateDetail(name: string, artist: string, candDur: number, targetDur: number): string {
+  const titlePart = artist ? `${name} - ${artist}` : name;
+  if (targetDur > 10 && candDur > 10) {
+    const diff = Math.round(Math.abs(candDur - targetDur));
+    return `${titlePart} (差${diff}s)`;
+  }
+  return titlePart;
 }
 
 async function fetchFromLrcLib(
@@ -548,11 +611,17 @@ async function fetchFromLrcLib(
       if (parsed.length > 0) {
         const hasWord = parsed.some((l) => Boolean(l.words && l.words.length > 0));
         out.push({
-          score: 140 + (hasWord ? 35 : 0),
+          score: 156 + (hasWord ? 26 : 0),
           candidate: {
             id: `lrclib:${exact.id ?? "exact"}`,
             source: hasWord ? "lrclib-elrc" : "lrclib-lrc",
             label: hasWord ? "LRCLIB · 逐字" : "LRCLIB · 精准",
+            detail: formatCandidateDetail(
+              exact.trackName || cleanTitle,
+              exact.artistName || cleanArtist,
+              Math.round(exact.duration ?? 0),
+              durationSecs
+            ),
             hasWordSync: hasWord,
             lines: parsed,
           },
@@ -565,12 +634,20 @@ async function fetchFromLrcLib(
     return { instrumental: false, candidates: out };
   }
 
-  // 2. 模糊 /api/search（按曲名 + 歌手 + 时长误差严格评分）
+  // 2. 模糊 /api/search（优先 曲名+歌手；若国区汉化歌手导致空结果且有精确时长，兜底纯曲名 + 严格 ±2.5s 时长匹配）
   const q = cleanArtist ? `${cleanTitle} ${cleanArtist}` : cleanTitle;
-  const list = await fetchJsonBounded<LrcLibCandidate[]>(
+  let list = await fetchJsonBounded<LrcLibCandidate[]>(
     `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`,
     signal
   );
+  let titleOnlyFallback = false;
+  if (!signal?.aborted && (!Array.isArray(list) || list.length === 0) && cleanArtist && durationSecs > 15) {
+    list = await fetchJsonBounded<LrcLibCandidate[]>(
+      `https://lrclib.net/api/search?q=${encodeURIComponent(cleanTitle)}`,
+      signal
+    );
+    titleOnlyFallback = true;
+  }
   if (signal?.aborted || !Array.isArray(list)) {
     return { instrumental: false, candidates: out };
   }
@@ -602,25 +679,30 @@ async function fetchFromLrcLib(
           ? Math.abs(item.duration - durationSecs)
           : 0;
 
+      if (titleOnlyFallback && durDiff > 2.5) {
+        return { item, score: -100 };
+      }
+
       let score = 0;
       if (cTitle === normTitle) score += 62;
       else if (cTitle.includes(normTitle) || normTitle.includes(cTitle)) score += 30;
       else score -= 45;
 
-      if (normArtist && cArtist) {
+      if (!titleOnlyFallback && normArtist && cArtist) {
         if (cArtist === normArtist) score += 42;
         else if (cArtist.includes(normArtist) || normArtist.includes(cArtist)) score += 22;
         else score -= 18;
       }
 
-      if (durDiff <= 2) score += 20;
+      if (durDiff <= 1) score += 28;
+      else if (durDiff <= 2) score += 20;
       else if (durDiff <= 4) score += 10;
       else if (durDiff > 12) score -= 85;
       else score -= durDiff * 4;
 
       return { item, score };
     })
-    .filter((x) => x.score >= 18)
+    .filter((x) => x.score >= 22)
     .sort((a, b) => b.score - a.score)
     .slice(0, 2);
 
@@ -631,11 +713,17 @@ async function fetchFromLrcLib(
     if (parsed.length > 0) {
       const hasWord = parsed.some((l) => Boolean(l.words && l.words.length > 0));
       out.push({
-        score: score + (hasWord ? 30 : 0),
+        score: score + (hasWord ? 26 : 0),
         candidate: {
           id: `lrclib:${item.id ?? score}`,
           source: hasWord ? "lrclib-elrc" : "lrclib-lrc",
           label: hasWord ? "LRCLIB · 逐字" : "LRCLIB · 标准",
+          detail: formatCandidateDetail(
+            item.trackName || cleanTitle,
+            item.artistName || cleanArtist,
+            Math.round(item.duration ?? 0),
+            durationSecs
+          ),
           hasWordSync: hasWord,
           lines: parsed,
         },
@@ -650,10 +738,11 @@ async function fetchFromNetease(
   cleanTitle: string,
   cleanArtist: string,
   durationSecs: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  customQuery?: string
 ): Promise<{ score: number; candidate: LyricCandidate }[]> {
   if (signal?.aborted) return [];
-  const q = cleanArtist ? `${cleanTitle} ${cleanArtist}` : cleanTitle;
+  const q = customQuery?.trim() || (cleanArtist ? `${cleanTitle} ${cleanArtist}` : cleanTitle);
   let rawList: NeteaseRawCandidate[] = [];
   try {
     rawList = await invoke<NeteaseRawCandidate[]>("search_netease_lyrics", {
@@ -674,8 +763,13 @@ async function fetchFromNetease(
       durationSecs > 10 && item.durationSecs > 10
         ? Math.abs(item.durationSecs - durationSecs)
         : 0;
-    const durBonus = durDiff <= 2 ? 24 : durDiff <= 4 ? 12 : durDiff > 10 ? -40 : -durDiff * 3;
+    // 自动匹配时淘汰时长偏差 > 10s 的错版；手动关键词搜词放宽以便用户自由挑版
+    if (!customQuery && durDiff > 10) continue;
+
+    // 真实采用后端严格匹配分（满分为 65+45+28 = 138），让错版 YRC 绝不会压过 LRCLIB 精准原版
+    const baseScore = Number.isFinite(item.matchScore) ? item.matchScore : 80;
     const tlyricSimple = item.tlyric ? await convertToSimplified(item.tlyric) : "";
+    const detail = formatCandidateDetail(item.name, item.artist, item.durationSecs, durationSecs);
 
     // 优先解析网易云真逐字 YRC
     if (item.yrc && item.yrc.trim().length > 10) {
@@ -684,11 +778,12 @@ async function fetchFromNetease(
       if (parsedYrc.length >= 2) {
         const hasTrans = parsedYrc.some((l) => Boolean(l.subText));
         out.push({
-          score: 165 + durBonus + (hasTrans ? 12 : 0),
+          score: baseScore + 28 + (hasTrans ? 8 : 0),
           candidate: {
             id: `netease-yrc:${item.id}`,
             source: "netease-yrc",
             label: hasTrans ? "网易云 · 逐字双语" : "网易云 · 真逐字",
+            detail,
             hasWordSync: true,
             lines: parsedYrc,
           },
@@ -704,11 +799,12 @@ async function fetchFromNetease(
       if (parsedLrc.length >= 2) {
         const hasTrans = parsedLrc.some((l) => Boolean(l.subText));
         out.push({
-          score: 120 + durBonus + (hasTrans ? 12 : 0),
+          score: baseScore + (hasTrans ? 8 : 0),
           candidate: {
             id: `netease-lrc:${item.id}`,
             source: "netease-lrc",
             label: hasTrans ? "网易云 · 双语" : "网易云 · 标准",
+            detail,
             hasWordSync: false,
             lines: parsedLrc,
           },
@@ -784,19 +880,91 @@ export async function fetchLyricCandidates(
 
   combined.sort((a, b) => b.score - a.score);
 
-  // 去重保留最多 4 个不同候选供用户一键“换词”
+  // 去重保留最多 5 个不同候选供用户挑选
   const deduped: LyricCandidate[] = [];
   const seenIds = new Set<string>();
   for (const { candidate } of combined) {
     if (seenIds.has(candidate.id)) continue;
     seenIds.add(candidate.id);
     deduped.push(candidate);
-    if (deduped.length >= 4) break;
+    if (deduped.length >= 5) break;
   }
 
   const result: LyricLookupResult = { status: "matched", candidates: deduped };
   saveCacheToStorage(cacheKey, result);
   return result;
+}
+
+/**
+ * 用户手动输入关键词实时检索歌词候选（当原曲元数据带怪异后缀/外文译名导致自动匹配偏差时使用）
+ */
+export async function searchLyricCandidatesManual(
+  customQuery: string,
+  durationSecs: number,
+  signal?: AbortSignal
+): Promise<LyricLookupResult> {
+  const q = customQuery.trim();
+  if (!q) return { status: "not_found", candidates: [] };
+  const simpQ = await convertToSimplified(q);
+  if (signal?.aborted) return { status: "not_found", candidates: [] };
+
+  const [neteaseRes, lrcLibList] = await Promise.all([
+    fetchFromNetease(simpQ || q, "", durationSecs, signal, simpQ || q),
+    fetchJsonBounded<LrcLibCandidate[]>(
+      `https://lrclib.net/api/search?q=${encodeURIComponent(q)}`,
+      signal
+    ),
+  ]);
+  if (signal?.aborted) return { status: "not_found", candidates: [] };
+
+  const lrcLibOut: { score: number; candidate: LyricCandidate }[] = [];
+  if (Array.isArray(lrcLibList)) {
+    const synced = lrcLibList.filter((x) => Boolean(x.syncedLyrics)).slice(0, 3);
+    for (let i = 0; i < synced.length; i++) {
+      if (signal?.aborted) break;
+      const item = synced[i];
+      const simplified = await convertToSimplified(item.syncedLyrics!);
+      const parsed = parseLrc(simplified);
+      if (parsed.length > 0) {
+        const hasWord = parsed.some((l) => Boolean(l.words && l.words.length > 0));
+        const durDiff =
+          durationSecs > 10 && typeof item.duration === "number"
+            ? Math.abs(item.duration - durationSecs)
+            : 0;
+        lrcLibOut.push({
+          score: 115 - i * 10 - Math.min(40, durDiff * 2) + (hasWord ? 24 : 0),
+          candidate: {
+            id: `lrclib:${item.id ?? `m-${i}`}`,
+            source: hasWord ? "lrclib-elrc" : "lrclib-lrc",
+            label: hasWord ? "LRCLIB · 逐字" : "LRCLIB · 搜索",
+            detail: formatCandidateDetail(
+              item.trackName || q,
+              item.artistName || "",
+              Math.round(item.duration ?? 0),
+              durationSecs
+            ),
+            hasWordSync: hasWord,
+            lines: parsed,
+          },
+        });
+      }
+    }
+  }
+
+  const combined = [...neteaseRes, ...lrcLibOut].sort((a, b) => b.score - a.score);
+  const deduped: LyricCandidate[] = [];
+  const seen = new Set<string>();
+  for (const { candidate } of combined) {
+    if (seen.has(candidate.id)) continue;
+    seen.add(candidate.id);
+    deduped.push(candidate);
+    if (deduped.length >= 6) break;
+  }
+
+  return {
+    status: deduped.length > 0 ? "matched" : "not_found",
+    candidates: deduped,
+  };
 }
 
 /** 估算普通行级 LRC 的单句自然演唱时长（标点与停顿加权） */
@@ -840,7 +1008,8 @@ function findLineIndexBinary(lines: LyricLine[], t: number): number {
 export function resolveLyricSnapshot(
   lines: LyricLine[],
   positionSecs: number,
-  userOffsetSecs = 0
+  userOffsetSecs = 0,
+  isWordSyncedHint?: boolean
 ): LyricSnapshot {
   if (lines.length === 0) {
     return {
@@ -861,9 +1030,12 @@ export function resolveLyricSnapshot(
     };
   }
 
-  // 真逐字歌词仅给极微弱 +0.05s 渲染管线补偿，确保毫秒级贴嘴型；行级 LRC 给 +0.16s 视觉切行提前量
-  const isWordSyncedTrack = Boolean(lines[0]?.words || lines[1]?.words);
-  const lookahead = isWordSyncedTrack ? 0.05 : 0.16;
+  // 配合统一高精度播放时钟：真逐字仅留 +0.02s 渲染管线补偿，行级 LRC 留 +0.08s 视觉起唱提前量
+  const isWordSyncedTrack =
+    isWordSyncedHint !== undefined
+      ? isWordSyncedHint
+      : lines.some((l) => Boolean(l.words && l.words.length > 0));
+  const lookahead = isWordSyncedTrack ? 0.02 : 0.08;
   const t = positionSecs + lookahead + userOffsetSecs;
 
   // 1. 首句开唱前的前奏阶段
