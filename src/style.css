@@ -184,9 +184,13 @@ body,
 /* 1. Apple Music 同款 60fps 双层柔边光学扫光（3 段式液态羽化遮罩，静态像素锁死绝对零抖动） */
 .lyric-theme-dark .lyric-k-base {
   color: rgba(255, 255, 255, 0.34);
+  font-kerning: none;
+  font-variant-ligatures: none;
 }
 .lyric-theme-dark .lyric-k-fill {
   color: #ffffff;
+  font-kerning: none;
+  font-variant-ligatures: none;
   text-shadow: 0 0 13px color-mix(in srgb, var(--lyric-accent, #34d399) 38%, transparent);
   -webkit-mask-image: linear-gradient(
     90deg,
@@ -206,9 +210,13 @@ body,
 
 .lyric-theme-light .lyric-k-base {
   color: rgba(24, 24, 27, 0.30);
+  font-kerning: none;
+  font-variant-ligatures: none;
 }
 .lyric-theme-light .lyric-k-fill {
   color: #111216;
+  font-kerning: none;
+  font-variant-ligatures: none;
   text-shadow: 0 0 9px color-mix(in srgb, var(--lyric-accent, #ff5500) 24%, transparent);
   -webkit-mask-image: linear-gradient(
     90deg,

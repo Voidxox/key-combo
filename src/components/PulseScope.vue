@@ -20,7 +20,7 @@ const targetBands = new Float32Array(BANDS);
 const smoothBands = new Float32Array(BANDS);
 const peakCaps = new Float32Array(BANDS);
 const peakVel = new Float32Array(BANDS);
-const peakHold = new Uint8Array(BANDS);
+const peakHold = new Float32Array(BANDS);
 
 let spectrumActive = false;
 let targetImpulse = 0;
@@ -28,6 +28,10 @@ let velocity = 0;
 let currentVal = 0;
 let rafId = 0;
 let frameCount = 0;
+let waveShiftCount = 0;
+let wavePhase = 0;
+let springAccumulator = 0;
+let lastDrawTs = 0;
 let resizeObserver: ResizeObserver | null = null;
 let cachedCtx: CanvasRenderingContext2D | null = null;
 let cachedW = 0;
@@ -73,6 +77,7 @@ function stopFrame() {
     cancelAnimationFrame(rafId);
     rafId = 0;
   }
+  lastDrawTs = 0;
 }
 
 function injectPulse(kind: KeyKind, milestone: boolean) {
@@ -121,12 +126,16 @@ function setSpectrum(bands: number[], active: boolean) {
 
 defineExpose({ injectPulse, setSpectrum });
 
-function draw() {
+function draw(nowTs: number) {
   rafId = 0;
   if (document.hidden) return;
 
   const canvas = canvasRef.value;
   if (!canvas) return;
+
+  const dt = lastDrawTs > 0 ? Math.min(0.05, Math.max(0.001, (nowTs - lastDrawTs) / 1000)) : 1 / 60;
+  lastDrawTs = nowTs;
+  const dt60 = dt * 60;
 
   if (cachedW <= 0 || cachedH <= 0 || !cachedCtx) {
     syncCanvasMetrics();
@@ -145,23 +154,29 @@ function draw() {
       cachedGradKey = "";
     }
 
-    const force = (targetImpulse - currentVal) * 0.34;
-    velocity = (velocity + force) * 0.66;
-    currentVal += velocity;
-    targetImpulse *= 0.72;
-    if (Math.abs(targetImpulse) < 0.001) targetImpulse = 0;
-    if (Math.abs(velocity) < 0.001 && Math.abs(currentVal) < 0.001 && targetImpulse === 0) {
-      velocity = 0;
-      currentVal = 0;
-    }
-
-    frameCount++;
-    if (frameCount % 2 === 0) {
-      for (let i = 0; i < SAMPLES - 1; i++) {
-        wave[i] = wave[i + 1];
+    springAccumulator += dt;
+    let springSteps = 0;
+    while (springAccumulator >= 1 / 60 && springSteps < 4) {
+      const force = (targetImpulse - currentVal) * 0.34;
+      velocity = (velocity + force) * 0.66;
+      currentVal += velocity;
+      targetImpulse *= 0.72;
+      if (Math.abs(targetImpulse) < 0.001) targetImpulse = 0;
+      if (Math.abs(velocity) < 0.001 && Math.abs(currentVal) < 0.001 && targetImpulse === 0) {
+        velocity = 0;
+        currentVal = 0;
       }
-      wave[SAMPLES - 1] = currentVal;
+      frameCount++;
+      waveShiftCount++;
+      if (waveShiftCount % 2 === 0) {
+        for (let i = 0; i < SAMPLES - 1; i++) wave[i] = wave[i + 1];
+        wave[SAMPLES - 1] = currentVal;
+      }
+      springAccumulator -= 1 / 60;
+      springSteps++;
     }
+    if (springSteps === 4 && springAccumulator >= 1 / 60) springAccumulator = 0;
+    wavePhase += dt * 8.4;
 
     let anyWaveEnergy = Math.abs(currentVal) > 0.002 || Math.abs(velocity) > 0.002;
     if (!anyWaveEnergy) {
@@ -178,17 +193,18 @@ function draw() {
     for (let i = 0; i < BANDS; i++) {
       const target = spectrumActive ? targetBands[i] : 0;
       const prev = smoothBands[i];
-      smoothBands[i] = target > prev ? prev + (target - prev) * 0.42 : prev + (target - prev) * 0.16;
+      const alpha = target > prev ? 1 - Math.exp(-dt * 32.7) : 1 - Math.exp(-dt * 10.5);
+      smoothBands[i] = prev + (target - prev) * alpha;
       if (smoothBands[i] < 0.002 && !spectrumActive) smoothBands[i] = 0;
       if (smoothBands[i] >= peakCaps[i]) {
         peakCaps[i] = smoothBands[i];
         peakVel[i] = 0;
-        peakHold[i] = 9; // 悬停 9 帧后模拟真实重力缓落，呈现专业录音室电平表手感
+        peakHold[i] = 0.15;
       } else if (peakHold[i] > 0) {
-        peakHold[i]--;
+        peakHold[i] = Math.max(0, peakHold[i] - dt);
       } else {
-        peakVel[i] = Math.min(0.036, peakVel[i] + 0.0014);
-        peakCaps[i] = Math.max(0, peakCaps[i] - peakVel[i]);
+        peakVel[i] = Math.min(2.16, peakVel[i] + 5.04 * dt);
+        peakCaps[i] = Math.max(0, peakCaps[i] - peakVel[i] * dt);
       }
       avgEnergy += smoothBands[i];
       if (smoothBands[i] > 0.015 || peakCaps[i] > 0.02) {
@@ -288,7 +304,7 @@ function draw() {
         } else {
           // 双层辉光复古示波器：底层柔光扩散 + 顶层利落主波
           const midY = h * 0.5;
-          const phaseBase = frameCount * 0.14;
+          const phaseBase = wavePhase;
           const buildWavePath = () => {
             ctx.beginPath();
             for (let i = 0; i < SAMPLES; i++) {
@@ -393,11 +409,12 @@ function draw() {
       // 3. 里程碑极克制几何微火花
       for (let i = sparks.length - 1; i >= 0; i--) {
         const s = sparks[i];
-        s.x += s.vx;
-        s.y += s.vy;
-        s.vx *= 0.94;
-        s.vy *= 0.94;
-        s.life -= 0.04;
+        s.x += s.vx * dt60;
+        s.y += s.vy * dt60;
+        const drag = Math.pow(0.94, dt60);
+        s.vx *= drag;
+        s.vy *= drag;
+        s.life -= dt * 2.4;
         if (s.life <= 0) {
           sparks.splice(i, 1);
           continue;

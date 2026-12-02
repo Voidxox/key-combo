@@ -6,7 +6,9 @@ use music::{MediaInfoPayload, MusicState};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicIsize, AtomicU32};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,7 +21,7 @@ use windows::core::{PCWSTR, PWSTR};
 #[cfg(windows)]
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
-    LPARAM, LRESULT, WPARAM,
+    LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM,
 };
 #[cfg(windows)]
 use windows::Win32::Globalization::{LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE};
@@ -30,8 +32,9 @@ use windows::Win32::System::Registry::{
 };
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, CreateMutexW, GetCurrentThreadId, OpenEventW, OpenProcess,
+    QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -95,6 +98,18 @@ fn classify_process_name(proc_lower: &str) -> u8 {
         | "typora.exe"
         | "notepad++.exe"
         | "sublime_text.exe"
+        | "trae.exe"
+        | "kiro.exe"
+        | "fleet.exe"
+        | "rustrover64.exe"
+        | "datagrip64.exe"
+        | "phpstorm64.exe"
+        | "rubymine64.exe"
+        | "studio64.exe"
+        | "neovide.exe"
+        | "nvim-qt.exe"
+        | "hx.exe"
+        | "t3-code.exe"
         | "key-combo.exe" => CAT_IDE,
         "windowsterminal.exe"
         | "wt.exe"
@@ -103,7 +118,11 @@ fn classify_process_name(proc_lower: &str) -> u8 {
         | "cmd.exe"
         | "mintty.exe"
         | "alacritty.exe"
-        | "wezterm-gui.exe" => CAT_TERMINAL,
+        | "wezterm-gui.exe"
+        | "warp.exe"
+        | "ghostty.exe"
+        | "tabby.exe"
+        | "hyper.exe" => CAT_TERMINAL,
         "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "arc.exe" | "quark.exe" => {
             CAT_BROWSER
         }
@@ -146,6 +165,7 @@ pub struct InteractionStatusPayload {
     pub code_only: bool,
     pub autostart: bool,
     pub fullscreen_paused: bool,
+    pub hotkey_mode: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -154,6 +174,7 @@ struct PersistedLayout {
     y: Option<i32>,
     code_only: Option<bool>,
     compact: Option<bool>,
+    hotkey_mode: Option<String>,
 }
 
 struct TrayMenuHandles {
@@ -179,7 +200,26 @@ struct AppState {
     pending_x: Arc<AtomicI32>,
     pending_y: Arc<AtomicI32>,
     has_pending_move: Arc<AtomicBool>,
+    drawer_open: Arc<AtomicBool>,
+    hotkey_mode: Arc<AtomicU8>,
     tray_menus: Mutex<Option<TrayMenuHandles>>,
+}
+
+fn hotkey_mode_name(mode: u8) -> &'static str {
+    match mode {
+        1 => "ctrl_shift_alt",
+        2 => "off",
+        _ => "ctrl_alt",
+    }
+}
+
+fn parse_hotkey_mode(mode: &str) -> Option<u8> {
+    match mode {
+        "ctrl_alt" => Some(0),
+        "ctrl_shift_alt" => Some(1),
+        "off" => Some(2),
+        _ => None,
+    }
 }
 
 #[cfg(windows)]
@@ -207,9 +247,17 @@ static HOOK_APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static HOOK_EVENT_TX: OnceLock<SyncSender<HookEvent>> = OnceLock::new();
 #[cfg(windows)]
 static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static WAKE_EVENT_HANDLE: AtomicIsize = AtomicIsize::new(0);
 
 #[cfg(windows)]
 static KEY_PRESSED: [AtomicBool; 256] = {
+    const INIT: AtomicBool = AtomicBool::new(false);
+    [INIT; 256]
+};
+
+#[cfg(windows)]
+static SUPPRESS_RELEASE: [AtomicBool; 256] = {
     const INIT: AtomicBool = AtomicBool::new(false);
     [INIT; 256]
 };
@@ -234,13 +282,25 @@ fn load_layout() -> PersistedLayout {
         .unwrap_or_default()
 }
 
+fn write_layout_atomic(path: &PathBuf, layout: &PersistedLayout) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(layout) {
+        let tmp_path = path.with_extension("json.tmp");
+        if fs::write(&tmp_path, &json).is_ok() {
+            if fs::rename(&tmp_path, path).is_err() {
+                let _ = fs::write(path, &json);
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
+    }
+}
+
 fn save_layout(x: Option<i32>, y: Option<i32>, code_only: bool, compact: Option<bool>) {
     let Some(path) = layout_file_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let mut current = load_layout();
     if x.is_some() {
         current.x = x;
@@ -252,15 +312,16 @@ fn save_layout(x: Option<i32>, y: Option<i32>, code_only: bool, compact: Option<
         current.compact = compact;
     }
     current.code_only = Some(code_only);
-    if let Ok(json) = serde_json::to_string_pretty(&current) {
-        let tmp_path = path.with_extension("json.tmp");
-        if fs::write(&tmp_path, &json).is_ok() {
-            if fs::rename(&tmp_path, &path).is_err() {
-                let _ = fs::write(&path, &json);
-                let _ = fs::remove_file(&tmp_path);
-            }
-        }
-    }
+    write_layout_atomic(&path, &current);
+}
+
+fn save_hotkey_mode(mode: &str) {
+    let Some(path) = layout_file_path() else {
+        return;
+    };
+    let mut current = load_layout();
+    current.hotkey_mode = Some(mode.to_string());
+    write_layout_atomic(&path, &current);
 }
 
 #[cfg(windows)]
@@ -273,6 +334,10 @@ impl Drop for SingleInstanceGuard {
             unsafe {
                 let _ = CloseHandle(self.0);
             }
+        }
+        let event = WAKE_EVENT_HANDLE.swap(0, Ordering::SeqCst);
+        if event != 0 {
+            unsafe { let _ = CloseHandle(HANDLE(event as *mut _)); }
         }
     }
 }
@@ -287,14 +352,24 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(handle);
-            let title = to_wide_null("KeyCombo");
-            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
-                if !hwnd.0.is_null() {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    let _ = SetForegroundWindow(hwnd);
+            let event_name = to_wide_null("Local\\KeyCombo_WakeEvent_v1");
+            if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_name.as_ptr())) {
+                let _ = SetEvent(event);
+                let _ = CloseHandle(event);
+            } else {
+                let title = to_wide_null("KeyCombo");
+                if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+                    if !hwnd.0.is_null() {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
                 }
             }
             return None;
+        }
+        let event_name = to_wide_null("Local\\KeyCombo_WakeEvent_v1");
+        if let Ok(event) = CreateEventW(None, false, false, PCWSTR(event_name.as_ptr())) {
+            WAKE_EVENT_HANDLE.store(event.0 as isize, Ordering::SeqCst);
         }
         Some(SingleInstanceGuard(handle))
     }
@@ -407,11 +482,23 @@ fn sync_tray_ui(app: &AppHandle) {
     let locked = st.click_through.load(Ordering::Relaxed);
     let code_only = st.code_only.load(Ordering::Relaxed);
     let autostart = is_autostart_enabled();
+    let hotkey_mode = hotkey_mode_name(st.hotkey_mode.load(Ordering::Relaxed));
+    let shortcut = match hotkey_mode {
+        "ctrl_shift_alt" => "Ctrl+Shift+Alt",
+        "off" => "快捷键已关闭",
+        _ => "Ctrl+Alt",
+    };
 
     if let Ok(guard) = st.tray_menus.lock() {
         if let Some(handles) = guard.as_ref() {
             let _ = handles.show_item.set_checked(visible);
             let _ = handles.lock_item.set_checked(locked);
+            let lock_label = if hotkey_mode == "off" {
+                format!("鼠标穿透锁定 ({shortcut})")
+            } else {
+                format!("鼠标穿透锁定 ({shortcut}+L)")
+            };
+            let _ = handles.lock_item.set_text(lock_label);
             let _ = handles.code_only_item.set_checked(code_only);
             let _ = handles.autostart_item.set_checked(autostart);
         }
@@ -427,6 +514,9 @@ fn sync_tray_ui(app: &AppHandle) {
         }
         if code_only {
             tags.push("仅IDE");
+        }
+        if hotkey_mode != "ctrl_alt" {
+            tags.push(if hotkey_mode == "off" { "快捷键已关闭" } else { "快捷键 Ctrl+Shift+Alt" });
         }
         let tip = if tags.is_empty() {
             format!("KeyCombo v{APP_VERSION} · 正常显示")
@@ -449,6 +539,7 @@ fn emit_interaction_status(app: &AppHandle) {
         code_only: st.code_only.load(Ordering::Relaxed),
         autostart: is_autostart_enabled(),
         fullscreen_paused: st.fullscreen_paused.load(Ordering::Relaxed),
+        hotkey_mode: hotkey_mode_name(st.hotkey_mode.load(Ordering::Relaxed)).to_string(),
     };
     let _ = app.emit("interaction-status", payload);
     sync_tray_ui(app);
@@ -519,6 +610,12 @@ fn is_ctrl_down() -> bool {
 fn is_alt_down() -> bool {
     KEY_PRESSED[VK_LMENU.0 as usize].load(Ordering::Relaxed)
         || KEY_PRESSED[VK_RMENU.0 as usize].load(Ordering::Relaxed)
+}
+
+#[cfg(windows)]
+fn is_shift_down() -> bool {
+    KEY_PRESSED[VK_LSHIFT.0 as usize].load(Ordering::Relaxed)
+        || KEY_PRESSED[VK_RSHIFT.0 as usize].load(Ordering::Relaxed)
 }
 
 #[cfg(windows)]
@@ -599,13 +696,22 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         }
                     }
 
-                    if let Some(tx) = HOOK_EVENT_TX.get() {
-                        if vk == 0x4C && is_ctrl_down() && is_alt_down() {
-                            let _ = tx.try_send(HookEvent::ToggleClickThrough);
-                        } else if vk == 0x4D && is_ctrl_down() && is_alt_down() {
-                            let _ = tx.try_send(HookEvent::ToggleMute);
-                        } else if vk == 0x50 && is_ctrl_down() && is_alt_down() {
-                            let _ = tx.try_send(HookEvent::ToggleCompact);
+                    if let (Some(tx), Some(app)) = (HOOK_EVENT_TX.get(), HOOK_APP_HANDLE.get()) {
+                        let mode = app.state::<AppState>().hotkey_mode.load(Ordering::Relaxed);
+                        let modifiers_match = match mode {
+                            1 => is_ctrl_down() && is_alt_down() && is_shift_down(),
+                            2 => false,
+                            _ => is_ctrl_down() && is_alt_down() && !is_shift_down(),
+                        };
+                        let matched = modifiers_match && matches!(vk, 0x4C | 0x4D | 0x50);
+                        if matched {
+                            SUPPRESS_RELEASE[vk as usize].store(true, Ordering::Relaxed);
+                            let event = match vk {
+                                0x4C => HookEvent::ToggleClickThrough,
+                                0x4D => HookEvent::ToggleMute,
+                                _ => HookEvent::ToggleCompact,
+                            };
+                            let _ = tx.try_send(event);
                         } else if let Some(app) = HOOK_APP_HANDLE.get() {
                             let st = app.state::<AppState>();
                             if st.pulse_allowed.load(Ordering::Relaxed) {
@@ -621,6 +727,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
             } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
                 let was_down = KEY_PRESSED[vk as usize].swap(false, Ordering::Relaxed);
+                let suppress_release = SUPPRESS_RELEASE[vk as usize].swap(false, Ordering::Relaxed);
                 if is_alt_vk(vk) && !is_alt_down() {
                     if let (Some(app), Some(tx)) = (HOOK_APP_HANDLE.get(), HOOK_EVENT_TX.get()) {
                         let st = app.state::<AppState>();
@@ -631,7 +738,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     }
                 } else if was_down && !is_pure_modifier(vk) {
                     if let (Some(app), Some(tx)) = (HOOK_APP_HANDLE.get(), HOOK_EVENT_TX.get()) {
-                        if app.state::<AppState>().pulse_allowed.load(Ordering::Relaxed) {
+                        if !suppress_release && app.state::<AppState>().pulse_allowed.load(Ordering::Relaxed) {
                             let _ = tx.try_send(HookEvent::KeyRelease {
                                 kind: classify_vk(vk),
                                 pan: classify_vk_pan(vk),
@@ -815,6 +922,19 @@ fn spawn_context_and_snap_watcher(app: AppHandle) {
                 tick = tick.wrapping_add(1);
                 let st = app.state::<AppState>();
 
+                #[cfg(windows)]
+                {
+                    let event = WAKE_EVENT_HANDLE.load(Ordering::Relaxed);
+                    if event != 0
+                        && unsafe { WaitForSingleObject(HANDLE(event as *mut _), 0) } == WAIT_OBJECT_0
+                    {
+                        st.user_hidden.store(false, Ordering::SeqCst);
+                        ensure_window_visible_on_screen(&app, true);
+                        sync_tray_ui(&app);
+                        emit_action_toast(&app, "桌面挂件已唤出");
+                    }
+                }
+
                 // 仅当左键真正松开且停稳 >= 120ms 后执行磁吸 + 持久化
                 if st.has_pending_move.load(Ordering::Relaxed) && !is_left_mouse_down() {
                     let elapsed = now_ms().saturating_sub(st.last_move_ms.load(Ordering::Relaxed));
@@ -822,9 +942,32 @@ fn spawn_context_and_snap_watcher(app: AppHandle) {
                         let px = st.pending_x.load(Ordering::Relaxed);
                         let py = st.pending_y.load(Ordering::Relaxed);
                         let (sx, sy) = snap_window_to_edges(&app, px, py);
+                        let mut saved_y = sy;
+                        if st.drawer_open.load(Ordering::Relaxed) {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let monitor = win
+                                    .current_monitor()
+                                    .ok()
+                                    .flatten()
+                                    .or_else(|| win.primary_monitor().ok().flatten());
+                                if let (Ok(size), Some(monitor)) = (win.outer_size(), monitor) {
+                                    let area = monitor.work_area();
+                                    let scale = monitor.scale_factor();
+                                    let area_mid_y = area.position.y + area.size.height as i32 / 2;
+                                    if sy + size.height as i32 / 2 > area_mid_y {
+                                        let collapsed_h = (STD_H * scale).round() as i32;
+                                        saved_y = (sy + ((PANEL_H - STD_H) * scale).round() as i32)
+                                            .clamp(
+                                                area.position.y,
+                                                area.position.y + area.size.height as i32 - collapsed_h,
+                                            );
+                                    }
+                                }
+                            }
+                        }
                         save_layout(
                             Some(sx),
-                            Some(sy),
+                            Some(saved_y),
                             st.code_only.load(Ordering::Relaxed),
                             None,
                         );
@@ -835,6 +978,20 @@ fn spawn_context_and_snap_watcher(app: AppHandle) {
                 if tick % 5 == 0 {
                     #[cfg(windows)]
                     {
+                        for vk in [VK_LMENU, VK_RMENU, VK_LCONTROL, VK_RCONTROL, VK_LSHIFT, VK_RSHIFT] {
+                            let physically_down = unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
+                            if !physically_down {
+                                KEY_PRESSED[vk.0 as usize].store(false, Ordering::Relaxed);
+                            }
+                        }
+                        if st.alt_override.load(Ordering::Relaxed)
+                            && unsafe { GetAsyncKeyState(VK_LMENU.0 as i32) } >= 0
+                            && unsafe { GetAsyncKeyState(VK_RMENU.0 as i32) } >= 0
+                        {
+                            st.alt_override.store(false, Ordering::SeqCst);
+                            sync_window_ignore_cursor(&app);
+                        }
+
                         let fs_busy = is_fullscreen_busy();
                         let prev_fs = st.fullscreen_paused.swap(fs_busy, Ordering::SeqCst);
                         if fs_busy != prev_fs {
@@ -979,6 +1136,20 @@ fn is_point_inside_any_monitor(app: &AppHandle, x: i32, y: i32) -> bool {
             && y >= a.position.y - 20
             && y <= a.position.y + (a.size.height as i32) - 40
     })
+}
+
+fn ensure_window_visible_on_screen(app: &AppHandle, focus: bool) {
+    let Some(win) = app.get_webview_window("main") else { return };
+    if let Ok(pos) = win.outer_position() {
+        if !is_point_inside_any_monitor(app, pos.x, pos.y) {
+            dock_bottom_right(app);
+        }
+    }
+    let _ = win.show();
+    let _ = win.set_always_on_top(true);
+    if focus {
+        let _ = win.set_focus();
+    }
 }
 
 fn dock_bottom_right(app: &AppHandle) {
@@ -1228,7 +1399,18 @@ fn get_interaction_status(state: tauri::State<'_, AppState>) -> InteractionStatu
         code_only: state.code_only.load(Ordering::Relaxed),
         autostart: is_autostart_enabled(),
         fullscreen_paused: state.fullscreen_paused.load(Ordering::Relaxed),
+        hotkey_mode: hotkey_mode_name(state.hotkey_mode.load(Ordering::Relaxed)).to_string(),
     }
+}
+
+#[tauri::command]
+fn set_hotkey_mode(app: AppHandle, mode: String) -> Result<(), String> {
+    let value = parse_hotkey_mode(&mode).ok_or_else(|| "Invalid hotkey mode".to_string())?;
+    app.state::<AppState>().hotkey_mode.store(value, Ordering::SeqCst);
+    save_hotkey_mode(&mode);
+    emit_interaction_status(&app);
+    emit_action_toast(&app, "全局快捷键设置已更新");
+    Ok(())
 }
 
 /// 精简收拢至 7 项核心高频动作的原生 Win11 右键菜单（低频偏好全部收进副屏「设置」Tab）
@@ -1241,11 +1423,18 @@ fn show_context_menu(app: AppHandle, compact: bool) -> Result<(), String> {
         .state::<AppState>()
         .click_through
         .load(Ordering::Relaxed);
-
-    let compact_label = if compact {
-        "展开标准仪表 (Ctrl+Alt+P)"
+    let mode = hotkey_mode_name(app.state::<AppState>().hotkey_mode.load(Ordering::Relaxed));
+    let shortcut = match mode {
+        "ctrl_shift_alt" => "Ctrl+Shift+Alt",
+        "off" => "快捷键已关闭",
+        _ => "Ctrl+Alt",
+    };
+    let compact_label = if mode == "off" {
+        if compact { "展开标准仪表 (快捷键已关闭)" } else { "折叠灵动胶囊 (快捷键已关闭)" }
+    } else if compact {
+        "展开标准仪表"
     } else {
-        "折叠灵动胶囊 (Ctrl+Alt+P)"
+        "折叠灵动胶囊"
     };
     let m_panel = MenuItem::with_id(&app, "ctx-panel", "打开 / 收起音乐与数据面板", true, None::<&str>)
         .map_err(|e| e.to_string())?;
@@ -1262,6 +1451,15 @@ fn show_context_menu(app: AppHandle, compact: bool) -> Result<(), String> {
         None::<&str>,
     )
     .map_err(|e| e.to_string())?;
+    if mode != "off" {
+        let _ = m_compact.set_text(format!("{} ({shortcut}+P)", if compact { "展开标准仪表" } else { "折叠灵动胶囊" }));
+    }
+    let lock_label = if mode == "off" {
+        format!("锁定鼠标穿透 ({shortcut})")
+    } else {
+        format!("锁定鼠标穿透 ({shortcut}+L)")
+    };
+    let _ = m_lock.set_text(lock_label);
     let m_dock = MenuItem::with_id(&app, "ctx-dock", "移回主屏右下角", true, None::<&str>)
         .map_err(|e| e.to_string())?;
     let m_hide = MenuItem::with_id(&app, "ctx-hide", "隐藏到系统托盘", true, None::<&str>)
@@ -1310,6 +1508,7 @@ fn set_hud_layout(
         .or_else(|| win.primary_monitor().ok().flatten());
 
     let st = app.state::<AppState>();
+    st.drawer_open.store(show_stats, Ordering::SeqCst);
     st.snapping.store(true, Ordering::SeqCst);
     // 按 WebView2 真实 devicePixelRatio 计算物理尺寸，彻底解决 Windows 异构多屏 DPI / 文本缩放导致的底边裁切
     if let Some(scale) = dpr.filter(|s| s.is_finite() && *s >= 0.75 && *s <= 4.0) {
@@ -1347,8 +1546,8 @@ fn set_hud_layout(
 
         let _ = win.set_position(PhysicalPosition::new(nx, ny));
         save_layout(
-            Some(nx),
-            Some(ny),
+            if show_stats { None } else { Some(nx) },
+            if show_stats { None } else { Some(ny) },
             st.code_only.load(Ordering::Relaxed),
             Some(compact),
         );
@@ -1368,6 +1567,7 @@ pub fn run() {
 
     let saved = load_layout();
     let initial_code_only = saved.code_only.unwrap_or(false);
+    let initial_hotkey_mode = saved.hotkey_mode.as_deref().and_then(parse_hotkey_mode).unwrap_or(0);
 
     let app_state = AppState {
         click_through: Arc::new(AtomicBool::new(false)),
@@ -1384,6 +1584,8 @@ pub fn run() {
         pending_x: Arc::new(AtomicI32::new(0)),
         pending_y: Arc::new(AtomicI32::new(0)),
         has_pending_move: Arc::new(AtomicBool::new(false)),
+        drawer_open: Arc::new(AtomicBool::new(false)),
+        hotkey_mode: Arc::new(AtomicU8::new(initial_hotkey_mode)),
         tray_menus: Mutex::new(None),
     };
 
@@ -1399,6 +1601,7 @@ pub fn run() {
             set_autostart,
             set_audio_feedback_state,
             get_interaction_status,
+            set_hotkey_mode,
             get_media_info,
             media_play_pause,
             media_next,
@@ -1530,8 +1733,7 @@ pub fn run() {
                                 sync_tray_ui(app);
                             } else {
                                 st.user_hidden.store(false, Ordering::SeqCst);
-                                let _ = w.show();
-                                let _ = w.set_always_on_top(true);
+                                ensure_window_visible_on_screen(app, true);
                                 sync_tray_ui(app);
                                 emit_action_toast(app, "桌面挂件已显示");
                             }
@@ -1543,10 +1745,7 @@ pub fn run() {
                         app.state::<AppState>()
                             .user_hidden
                             .store(false, Ordering::SeqCst);
-                        if let Some(w) = app.get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
+                        ensure_window_visible_on_screen(app, true);
                         sync_tray_ui(app);
                         let _ = app.emit("ctx-toggle-stats", ());
                     }
@@ -1601,10 +1800,7 @@ pub fn run() {
                             .state::<AppState>()
                             .user_hidden
                             .store(false, Ordering::SeqCst);
-                        if let Some(w) = tray.app_handle().get_webview_window("main") {
-                            let _ = w.show();
-                            let _ = w.set_focus();
-                        }
+                        ensure_window_visible_on_screen(tray.app_handle(), true);
                         sync_tray_ui(tray.app_handle());
                         emit_action_toast(tray.app_handle(), "已唤出并解锁穿透");
                     } else if let TrayIconEvent::Click {
@@ -1617,9 +1813,7 @@ pub fn run() {
                             .state::<AppState>()
                             .user_hidden
                             .store(false, Ordering::SeqCst);
-                        if let Some(w) = tray.app_handle().get_webview_window("main") {
-                            let _ = w.show();
-                        }
+                        ensure_window_visible_on_screen(tray.app_handle(), false);
                         sync_tray_ui(tray.app_handle());
                     }
                 });

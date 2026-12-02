@@ -883,9 +883,13 @@ impl PlaybackClock {
         // 若倍速发生变化，立即在当前预测位置重锚
         if rate_x100 != self.rate_x100 {
             self.rate_x100 = rate_x100;
+            self.is_playing = is_playing;
             self.eff_pos_ms = prev_est_ms;
             self.eff_anchor_ms = now_ms;
+            self.last_raw_pos_ms = raw_pos_ms;
+            self.last_raw_ut_ms = raw_ut_ms;
             self.clear_epoch_bounds();
+            return (self.eff_pos_ms, self.eff_anchor_ms);
         }
 
         let raw_changed = raw_pos_ms != self.last_raw_pos_ms || raw_ut_ms != self.last_raw_ut_ms;
@@ -1638,5 +1642,109 @@ pub fn spawn_wasapi_spectrum(app: AppHandle, state: Arc<MusicState>) {
     #[cfg(not(windows))]
     {
         let _ = (app, state);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{parse_artist_and_album, PlaybackClock};
+
+    const NOW: u64 = 1_700_000_000_000;
+    const DURATION: u64 = 240_000;
+
+    fn update(
+        clock: &mut PlaybackClock,
+        track: &str,
+        track_changed: u64,
+        playing: bool,
+        rate: u32,
+        position: u64,
+        updated: u64,
+        now: u64,
+    ) -> (u64, u64) {
+        clock.update(
+            "Apple Music",
+            track,
+            track_changed,
+            playing,
+            rate,
+            position,
+            DURATION,
+            updated,
+            now,
+        )
+    }
+
+    #[test]
+    fn parse_artist_and_album_handles_em_dash_and_explicit_album() {
+        assert_eq!(parse_artist_and_album("Artist — Album", ""), ("Artist".into(), "Album".into()));
+        assert_eq!(parse_artist_and_album("Artist — Embedded", "Explicit"), ("Artist".into(), "Explicit".into()));
+        assert_eq!(parse_artist_and_album("Artist", "Album"), ("Artist".into(), "Album".into()));
+    }
+
+    #[test]
+    fn apple_music_mid_track_takeover_applies_half_second_bias() {
+        let mut clock = PlaybackClock::default();
+        let (pos, _) = update(&mut clock, "one", NOW, true, 100, 12_000, 0, NOW);
+        assert_eq!(pos, 12_500);
+    }
+
+    #[test]
+    fn quantized_phase_lock_converges_and_small_error_does_not_reanchor() {
+        let mut jitter_clock = PlaybackClock::default();
+        update(&mut jitter_clock, "one", NOW, true, 100, 1_000, NOW, NOW);
+        let original_anchor = jitter_clock.eff_anchor_ms;
+        let original_base = jitter_clock.eff_pos_ms;
+        update(&mut jitter_clock, "one", NOW, true, 100, 1_000, NOW + 100, NOW + 100);
+        assert_eq!(jitter_clock.eff_anchor_ms, original_anchor);
+        assert_eq!(jitter_clock.eff_pos_ms, original_base);
+
+        let mut clock = PlaybackClock::default();
+        update(&mut clock, "one", NOW, true, 100, 1_000, NOW, NOW);
+        for offset in (100..=900).step_by(100) {
+            let position = 1_000 + (offset / 1_000) * 1_000;
+            update(&mut clock, "one", NOW, true, 100, position, NOW + offset, NOW + offset);
+        }
+        update(&mut clock, "one", NOW, true, 100, 2_000, NOW + 1_000, NOW + 1_000);
+        assert!(clock.phase_locked);
+        assert!((clock.epoch_max_ms - clock.epoch_min_ms) <= 140);
+
+        let locked_anchor = clock.eff_anchor_ms;
+        let mut previous = clock.extrapolate_ms(NOW + 1_000, DURATION);
+        for offset in (1_100..=2_000).step_by(100) {
+            let position = 1_000 + (offset / 1_000) * 1_000;
+            update(&mut clock, "one", NOW, true, 100, position, NOW + offset, NOW + offset);
+            let next = clock.extrapolate_ms(NOW + offset, DURATION);
+            assert!(next >= previous);
+            assert_eq!(clock.eff_anchor_ms, locked_anchor);
+            previous = next;
+        }
+    }
+
+    #[test]
+    fn true_seek_jumps_and_track_switch_rejects_stale_timeline() {
+        let mut clock = PlaybackClock::default();
+        update(&mut clock, "one", NOW, true, 100, 1_000, NOW, NOW);
+        let (seek_pos, _) = update(&mut clock, "one", NOW, true, 100, 8_000, NOW + 500, NOW + 500);
+        assert!((8_000..=9_000).contains(&seek_pos));
+        let (new_track_pos, _) = update(&mut clock, "two", NOW + 2_000, true, 100, 99_000, NOW + 500, NOW + 2_000);
+        assert_eq!(new_track_pos, 0);
+    }
+
+    #[test]
+    fn pause_freezes_resume_continues_and_rate_change_reanchors() {
+        let mut clock = PlaybackClock::default();
+        update(&mut clock, "one", NOW, true, 100, 5_000, NOW, NOW);
+        let (paused_pos, paused_anchor) = update(&mut clock, "one", NOW, false, 100, 5_000, NOW, NOW + 1_000);
+        let frozen = clock.extrapolate_ms(NOW + 8_000, DURATION);
+        assert_eq!(frozen, paused_pos);
+        update(&mut clock, "one", NOW, true, 100, 5_000, NOW + 1_000, NOW + 2_000);
+        let resumed = clock.extrapolate_ms(NOW + 3_000, DURATION);
+        assert!((resumed as i64 - paused_pos as i64 - 1_000).abs() < 30);
+        assert!(paused_anchor <= clock.eff_anchor_ms);
+        let before_rate = clock.extrapolate_ms(NOW + 3_000, DURATION);
+        update(&mut clock, "one", NOW, true, 150, 5_000, NOW + 3_000, NOW + 3_000);
+        let after_rate = clock.extrapolate_ms(NOW + 3_100, DURATION);
+        assert!((after_rate as i64 - before_rate as i64 - 150).abs() < 30);
     }
 }

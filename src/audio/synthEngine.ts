@@ -107,6 +107,7 @@ class KeyAudioEngine {
   private ambienceTimer: number | null = null;
   private idleSuspendTimer: number | null = null;
   private lofiStep = 0;
+  private deviceChangeListener: (() => void) | null = null;
 
   public setKeyUpEnabled(enabled: boolean) {
     this.keyUpEnabled = enabled;
@@ -176,6 +177,12 @@ class KeyAudioEngine {
     })();
     this.builtinLoading.set(id, task);
     return (await task) !== null;
+  }
+
+  public async preloadAllBuiltinPresets(): Promise<void> {
+    for (const id of ["thock", "topre", "panda", "creamy"] as const) {
+      await this.preloadBuiltinPreset(id);
+    }
   }
 
   /** 启动时静默从 IndexedDB 恢复用户导入的真实录音音效包 */
@@ -306,9 +313,26 @@ class KeyAudioEngine {
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!Ctor) return null;
       this.ctx = new Ctor({ latencyHint: "interactive" });
+      this.ctx.onstatechange = () => {
+        if (this.ctx && this.ctx.state !== "running" && this.ambienceMode !== "off") {
+          void this.ctx.resume().catch(() => undefined);
+        }
+      };
+      try {
+        if (navigator.mediaDevices?.addEventListener && !this.deviceChangeListener) {
+          this.deviceChangeListener = () => {
+            if (this.ctx && this.ambienceMode !== "off" && this.ctx.state !== "running") {
+              void this.ctx.resume().catch(() => undefined);
+            }
+          };
+          navigator.mediaDevices.addEventListener("devicechange", this.deviceChangeListener);
+        }
+      } catch {
+        // Audio device events are optional on some WebView runtimes.
+      }
     }
-    if (this.ctx.state === "suspended") {
-      void this.ctx.resume();
+    if (this.ctx.state !== "running") {
+      void this.ctx.resume().catch(() => undefined);
     }
     if (!this.keyBusInput && this.ctx) {
       const ctx = this.ctx;
@@ -366,8 +390,8 @@ class KeyAudioEngine {
       // 生成 3 秒无缝粉红噪音循环缓冲，用于柔和细雨与模拟磁带底噪
       const sr = this.ctx.sampleRate;
       const length = sr * 3;
-      const buf = this.ctx.createBuffer(1, length, sr);
-      const out = buf.getChannelData(0);
+      const fadeLen = Math.floor(sr * 0.15);
+      const raw = new Float32Array(length + fadeLen);
       let b0 = 0,
         b1 = 0,
         b2 = 0,
@@ -375,7 +399,7 @@ class KeyAudioEngine {
         b4 = 0,
         b5 = 0,
         b6 = 0;
-      for (let i = 0; i < length; i++) {
+      for (let i = 0; i < raw.length; i++) {
         const white = Math.random() * 2 - 1;
         b0 = 0.99886 * b0 + white * 0.0555179;
         b1 = 0.99332 * b1 + white * 0.0750759;
@@ -383,9 +407,18 @@ class KeyAudioEngine {
         b3 = 0.8665 * b3 + white * 0.3104856;
         b4 = 0.55 * b4 + white * 0.5329522;
         b5 = -0.7616 * b5 - white * 0.016898;
-        out[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.055;
+        raw[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.055;
         b6 = white * 0.115926;
       }
+      const buf = this.ctx.createBuffer(1, length, sr);
+      const out = buf.getChannelData(0);
+      for (let i = 0; i < fadeLen; i++) {
+        const p = i / Math.max(1, fadeLen - 1);
+        out[i] =
+          raw[length + i] * Math.cos((p * Math.PI) / 2) +
+          raw[i] * Math.sin((p * Math.PI) / 2);
+      }
+      out.set(raw.subarray(fadeLen, length), fadeLen);
       this.pinkNoiseBuffer = buf;
     }
 
@@ -582,7 +615,8 @@ class KeyAudioEngine {
     const src = ctx.createBufferSource();
     src.buffer = buf;
     // Klack 同款人性化微音高浮动，消除高频打字时的机械重复感
-    src.playbackRate.setValueAtTime(1 - pitchSpread + Math.random() * pitchSpread * 2, now);
+    const rate = 1 - pitchSpread + Math.random() * pitchSpread * 2;
+    src.playbackRate.setValueAtTime(rate, now);
 
     const g = ctx.createGain();
     const microGain = 0.93 + Math.random() * 0.14;
@@ -592,9 +626,11 @@ class KeyAudioEngine {
 
     const maxDur = Math.max(0.02, buf.duration - slice.offsetSec);
     const playDur = slice.durationSec ? Math.min(maxDur, slice.durationSec) : maxDur;
-    const fadeStart = Math.max(now + 0.008, now + playDur - 0.01);
+    const realDur = playDur / rate;
+    const fadeDur = Math.min(0.01, realDur * 0.35);
+    const fadeStart = Math.max(now + 0.002, now + realDur - fadeDur);
     g.gain.setValueAtTime(peakGain, fadeStart);
-    g.gain.exponentialRampToValueAtTime(0.0008, now + playDur);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + Math.max(0.006, realDur));
 
     src.connect(g);
     g.connect(out);
@@ -1117,59 +1153,64 @@ class KeyAudioEngine {
       }
 
       this.lofiStep = 0;
-      const stepMs = Math.round(60000 / 72 / 4);
+      const stepSec = 60 / 72 / 4;
+      let nextNoteTime = ctx.currentTime + 0.04;
       this.ambienceTimer = window.setInterval(() => {
         if (!this.ctx || !this.ambienceMasterGain) return;
-        const step = this.lofiStep % 16;
-        this.lofiStep++;
-        const now = this.ctx.currentTime;
+        const horizon = this.ctx.currentTime + 0.12;
+        while (nextNoteTime < horizon) {
+          const step = this.lofiStep % 16;
+          const noteTime = nextNoteTime + (step % 2 === 1 ? 0.016 : 0);
+          this.lofiStep++;
+          nextNoteTime += stepSec;
 
-        if (step === 0 || step === 7 || step === 10) {
-          const kick = this.ctx.createOscillator();
-          kick.type = "sine";
-          kick.frequency.setValueAtTime(102, now);
-          kick.frequency.exponentialRampToValueAtTime(38, now + 0.11);
-          const kg = this.ctx.createGain();
-          kg.gain.setValueAtTime(step === 0 ? 0.32 : 0.22, now);
-          kg.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-          kick.connect(kg);
-          kg.connect(this.ambienceMasterGain);
-          kick.start(now);
-          kick.stop(now + 0.16);
-        }
+          if (step === 0 || step === 7 || step === 10) {
+            const kick = this.ctx.createOscillator();
+            kick.type = "sine";
+            kick.frequency.setValueAtTime(102, noteTime);
+            kick.frequency.exponentialRampToValueAtTime(38, noteTime + 0.11);
+            const kg = this.ctx.createGain();
+            kg.gain.setValueAtTime(step === 0 ? 0.32 : 0.22, noteTime);
+            kg.gain.exponentialRampToValueAtTime(0.001, noteTime + 0.15);
+            kick.connect(kg);
+            kg.connect(this.ambienceMasterGain);
+            kick.start(noteTime);
+            kick.stop(noteTime + 0.16);
+          }
 
-        const imp = this.pickImpulse();
-        if ((step === 4 || step === 12) && imp) {
-          const sn = this.ctx.createBufferSource();
-          sn.buffer = imp;
-          const bp = this.ctx.createBiquadFilter();
-          bp.type = "bandpass";
-          bp.frequency.setValueAtTime(1450, now);
-          bp.Q.setValueAtTime(1.1, now);
-          const sg = this.ctx.createGain();
-          sg.gain.setValueAtTime(0.17, now);
-          sg.gain.exponentialRampToValueAtTime(0.001, now + 0.085);
-          sn.connect(bp);
-          bp.connect(sg);
-          sg.connect(this.ambienceMasterGain);
-          sn.start(now);
-        }
+          const imp = this.pickImpulse();
+          if ((step === 4 || step === 12) && imp) {
+            const sn = this.ctx.createBufferSource();
+            sn.buffer = imp;
+            const bp = this.ctx.createBiquadFilter();
+            bp.type = "bandpass";
+            bp.frequency.setValueAtTime(1450, noteTime);
+            bp.Q.setValueAtTime(1.1, noteTime);
+            const sg = this.ctx.createGain();
+            sg.gain.setValueAtTime(0.17 * (0.88 + Math.random() * 0.17), noteTime);
+            sg.gain.exponentialRampToValueAtTime(0.001, noteTime + 0.085);
+            sn.connect(bp);
+            bp.connect(sg);
+            sg.connect(this.ambienceMasterGain);
+            sn.start(noteTime);
+          }
 
-        if (step % 2 === 0 && imp) {
-          const hh = this.ctx.createBufferSource();
-          hh.buffer = imp;
-          const hp = this.ctx.createBiquadFilter();
-          hp.type = "highpass";
-          hp.frequency.setValueAtTime(5800, now);
-          const hg = this.ctx.createGain();
-          hg.gain.setValueAtTime(step % 4 === 0 ? 0.055 : 0.032, now);
-          hg.gain.exponentialRampToValueAtTime(0.0008, now + 0.025);
-          hh.connect(hp);
-          hp.connect(hg);
-          hg.connect(this.ambienceMasterGain);
-          hh.start(now);
+          if (step % 2 === 0 && imp) {
+            const hh = this.ctx.createBufferSource();
+            hh.buffer = imp;
+            const hp = this.ctx.createBiquadFilter();
+            hp.type = "highpass";
+            hp.frequency.setValueAtTime(5800, noteTime);
+            const hg = this.ctx.createGain();
+            hg.gain.setValueAtTime((step % 4 === 0 ? 0.055 : 0.032) * (0.88 + Math.random() * 0.17), noteTime);
+            hg.gain.exponentialRampToValueAtTime(0.0008, noteTime + 0.025);
+            hh.connect(hp);
+            hp.connect(hg);
+            hg.connect(this.ambienceMasterGain);
+            hh.start(noteTime);
+          }
         }
-      }, stepMs);
+      }, 25);
     }
   }
 

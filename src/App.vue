@@ -26,6 +26,12 @@ import {
 import PulseScope, { type VizMode } from "./components/PulseScope.vue";
 import LyricStage from "./components/LyricStage.vue";
 import StatsPanel, { type MediaInfo } from "./components/StatsPanel.vue";
+import {
+  copyLyricQuoteText,
+  exportLyricQuoteCard,
+  type LyricQuoteLineInput,
+  type LyricQuoteStyle,
+} from "./utils/lyricQuoteCard";
 import { extractAlbumAccent, getContrastInk, type AlbumAccent } from "./utils/albumPalette";
 import {
   fetchLyricCandidates,
@@ -42,7 +48,9 @@ import {
   type LyricCandidate,
   type LyricLookupStatus,
   type LyricMotionStyle,
+  type LyricSubMode,
   type LyricSnapshot,
+  importLocalLrcText,
 } from "./utils/lyricsClient";
 import {
   buildPastSixDaysSummaries,
@@ -78,6 +86,7 @@ interface InteractionStatusPayload {
   codeOnly: boolean;
   autostart: boolean;
   fullscreenPaused: boolean;
+  hotkeyMode: "ctrl_alt" | "ctrl_shift_alt" | "off";
 }
 
 interface AudioSpectrumPayload {
@@ -86,6 +95,7 @@ interface AudioSpectrumPayload {
 }
 
 type ChassisTheme = "obsidian" | "field";
+type ThemePref = "auto" | ChassisTheme;
 
 const STD_H = 98;
 const COMPACT_H = 52;
@@ -142,7 +152,7 @@ function isLyricMotionStyle(val: string | null): val is LyricMotionStyle {
 function loadPreferences() {
   const todayKey = dateKeyForOffset(0).key;
   const rec = loadDailyRecord(todayKey);
-  let savedTheme: ChassisTheme = "obsidian";
+  let savedTheme: ThemePref = "auto";
   let savedSound: SoundMode = "thock";
   let savedVol = 0.45;
   let savedAutoDim = true;
@@ -158,10 +168,13 @@ function loadPreferences() {
   let savedCompact = false;
   let savedKeyUp = true;
   let savedSpatial = true;
+  let savedClickThroughDim = false;
+  let savedLyricSubMode: LyricSubMode = "trans";
+  let savedLyricQuoteStyle: LyricQuoteStyle = "replay";
 
   try {
     const t = localStorage.getItem("keycombo:theme");
-    if (t === "obsidian" || t === "field") savedTheme = t;
+    if (t === "auto" || t === "obsidian" || t === "field") savedTheme = t;
     const s = localStorage.getItem("keycombo:sound");
     if (s === "tap") savedSound = "panda";
     else if (isSoundMode(s)) savedSound = s;
@@ -187,6 +200,11 @@ function loadPreferences() {
     if (localStorage.getItem("keycombo:compact") === "1") savedCompact = true;
     if (localStorage.getItem("keycombo:keyUpSound") === "0") savedKeyUp = false;
     if (localStorage.getItem("keycombo:spatialSound") === "0") savedSpatial = false;
+    savedClickThroughDim = localStorage.getItem("keycombo:clickThroughDim") === "1";
+    const subMode = localStorage.getItem("keycombo:lyricSubMode");
+    if (subMode === "trans" || subMode === "roma" || subMode === "off") savedLyricSubMode = subMode;
+    const qs = localStorage.getItem("keycombo:lyricQuoteStyle");
+    if (qs === "replay" || qs === "vinyl" || qs === "ticket") savedLyricQuoteStyle = qs;
   } catch {
     // ignore
   }
@@ -210,11 +228,23 @@ function loadPreferences() {
     compact: savedCompact,
     keyUpSound: savedKeyUp,
     spatialSound: savedSpatial,
+    clickThroughDim: savedClickThroughDim,
+    lyricSubMode: savedLyricSubMode,
+    lyricQuoteStyle: savedLyricQuoteStyle,
   };
 }
 
 const initial = loadPreferences();
-const theme = ref<ChassisTheme>(initial.theme);
+const themePref = ref<ThemePref>(initial.theme);
+const systemPrefersLight = ref(false);
+const theme = computed<ChassisTheme>(() =>
+  themePref.value === "auto" ? (systemPrefersLight.value ? "field" : "obsidian") : themePref.value
+);
+const lyricSyncVersion = ref(0);
+const lyricSubMode = ref<LyricSubMode>(initial.lyricSubMode);
+const lyricQuoteStyle = ref<LyricQuoteStyle>(initial.lyricQuoteStyle);
+const clickThroughDim = ref(initial.clickThroughDim);
+const hotkeyMode = ref<InteractionStatusPayload["hotkeyMode"]>("ctrl_alt");
 const todayRecord = ref<DailyRecord>(initial.rec);
 let pastSixDays: DaySummary[] = buildPastSixDaysSummaries();
 const weekStats = ref<DaySummary[]>(mergeWeekSummaries(pastSixDays, initial.rec));
@@ -259,6 +289,8 @@ const activeLyricCandidate = computed<LyricCandidate | null>(
   () => lyricCandidates.value[lyricCandidateIdx.value] ?? null
 );
 const activeLyricHasWordSync = computed(() => Boolean(activeLyricCandidate.value?.hasWordSync));
+const activeLyricHasTranslation = computed(() => lyricLines.value.some((line) => line.subText));
+const activeLyricHasRomaji = computed(() => lyricLines.value.some((line) => line.romaText));
 const lyricLines = computed(() => activeLyricCandidate.value?.lines ?? []);
 const spectrumActive = ref(false);
 const ambienceMode = ref<AmbienceMode>("off");
@@ -328,6 +360,9 @@ let bumpTimer: number | null = null;
 let milestoneTimer: number | null = null;
 let soundToastTimer: number | null = null;
 let volTimer: number | null = null;
+let preloadTimer: number | null = null;
+let themeMediaQuery: MediaQueryList | null = null;
+let themeMediaQueryListener: ((event: MediaQueryListEvent) => void) | null = null;
 let snapTimer: number | null = null;
 let resizeSyncTimer: number | null = null;
 let persistTimer: number | null = null;
@@ -461,6 +496,7 @@ const EMPTY_LYRIC_SNAP: LyricSnapshot = {
   interludeRemaining: 0,
   isInterlude: false,
   hasWordSync: false,
+  romaText: "",
 };
 
 const isDedicatedSource = computed(() => isDedicatedMusicSource(mediaInfo.value.sourceApp));
@@ -483,7 +519,8 @@ function syncLyricSnapshot(posSecs: number, force = false) {
     lyricLines.value,
     posSecs,
     totalLyricOffsetSecs.value,
-    activeLyricHasWordSync.value
+    activeLyricHasWordSync.value,
+    lyricSubMode.value
   );
   const cur = lyricSnap.value;
   if (
@@ -542,6 +579,9 @@ const effectiveDimmed = computed(
     !focusTapeRunning.value &&
     combo.value === 0
 );
+const clickThroughDimmed = computed(
+  () => clickThrough.value && !altOverride.value && !isHovered.value && clickThroughDim.value
+);
 
 function formatClock(secs: number): string {
   const s = Math.max(0, Math.floor(secs));
@@ -567,6 +607,7 @@ function computeLiveMediaPosSecs(info: MediaInfo): number {
 
 /** 硬重置前向单调时钟（仅用于切歌、手动 Seek、暂停恢复） */
 function hardResetLiveClock(posSecs: number) {
+  lyricSyncVersion.value++;
   const nowPerf = performance.now();
   const safePos = Math.max(0, posSecs);
   pllCurrentSecs = safePos;
@@ -654,6 +695,7 @@ function triggerLyricsLookup(info: MediaInfo, forceRefresh = false, allowNonDedi
 }
 
 function selectLyricCandidate(idx: number) {
+  lyricSyncVersion.value++;
   const cand = lyricCandidates.value[idx];
   if (!cand) return;
   lyricCandidateIdx.value = idx;
@@ -715,6 +757,7 @@ function formatOffsetLabel(val: number): string {
 }
 
 function resetLyricOffset() {
+  lyricSyncVersion.value++;
   if (Math.abs(lyricOffsetSecs.value) < 0.01) return;
   lyricOffsetSecs.value = 0;
   setTrackLyricOffset(mediaInfo.value.title, mediaInfo.value.artist, 0);
@@ -722,6 +765,7 @@ function resetLyricOffset() {
 }
 
 function nudgePlayerOffset(delta: number) {
+  lyricSyncVersion.value++;
   const appName = mediaInfo.value.sourceApp || "当前播放器";
   const next = Math.round(Math.max(-8, Math.min(8, playerOffsetSecs.value + delta)) * 10) / 10;
   playerOffsetSecs.value = next;
@@ -730,6 +774,7 @@ function nudgePlayerOffset(delta: number) {
 }
 
 function resetPlayerOffset() {
+  lyricSyncVersion.value++;
   if (Math.abs(playerOffsetSecs.value) < 0.01) return;
   const appName = mediaInfo.value.sourceApp || "当前播放器";
   playerOffsetSecs.value = 0;
@@ -739,6 +784,7 @@ function resetPlayerOffset() {
 
 /** 业界标准跟唱对拍（Tap-to-Sync）：在歌手唱出该句第一个字的瞬间点一下，一步锁定精准偏移 */
 function syncLyricToLine(lineTimeSecs: number, scope: "track" | "player" = "track") {
+  lyricSyncVersion.value++;
   const lookahead = activeLyricHasWordSync.value ? 0.02 : 0.08;
   const livePos = getLivePosSecs();
   const neededTotal = lineTimeSecs - (livePos + lookahead);
@@ -781,6 +827,7 @@ function syncLyricTicker() {
 }
 
 function nudgeLyricOffset(delta: number) {
+  lyricSyncVersion.value++;
   const next = Math.round(Math.max(-15, Math.min(15, lyricOffsetSecs.value + delta)) * 10) / 10;
   lyricOffsetSecs.value = next;
   setTrackLyricOffset(mediaInfo.value.title, mediaInfo.value.artist, next);
@@ -834,7 +881,9 @@ function applyMediaUpdate(incoming: MediaInfo) {
   }
 
   // 专辑封面变化时异步提取动态主色调
-  const coverSig = next.coverDataUrl ? `${next.coverDataUrl.length}:${next.coverDataUrl.slice(0, 64)}` : "";
+  const coverSig = next.coverDataUrl
+    ? `${next.coverDataUrl.length}:${next.coverDataUrl.slice(0, 24)}:${next.coverDataUrl.slice(Math.floor(next.coverDataUrl.length / 2), Math.floor(next.coverDataUrl.length / 2) + 24)}:${next.coverDataUrl.slice(-24)}`
+    : "";
   if (coverSig !== lastCoverKey) {
     lastCoverKey = coverSig;
     if (next.coverDataUrl) {
@@ -928,7 +977,7 @@ function persistToday() {
 
 function persistPrefs() {
   try {
-    localStorage.setItem("keycombo:theme", theme.value);
+    localStorage.setItem("keycombo:theme", themePref.value);
     localStorage.setItem("keycombo:sound", soundMode.value);
     localStorage.setItem("keycombo:volume", String(volume.value));
     localStorage.setItem("keycombo:autoDim", autoDim.value ? "1" : "0");
@@ -943,6 +992,9 @@ function persistPrefs() {
     localStorage.setItem("keycombo:compact", compactMode.value ? "1" : "0");
     localStorage.setItem("keycombo:keyUpSound", keyUpSound.value ? "1" : "0");
     localStorage.setItem("keycombo:spatialSound", spatialSound.value ? "1" : "0");
+    localStorage.setItem("keycombo:clickThroughDim", clickThroughDim.value ? "1" : "0");
+    localStorage.setItem("keycombo:lyricSubMode", lyricSubMode.value);
+    localStorage.setItem("keycombo:lyricQuoteStyle", lyricQuoteStyle.value);
   } catch {
     // ignore
   }
@@ -1033,9 +1085,110 @@ function resetTodayData() {
   weekStats.value = mergeWeekSummaries(pastSixDays, todayRecord.value);
 }
 
-function updateTheme(next: ChassisTheme) {
-  theme.value = next;
+function updateTheme(next: ThemePref) {
+  themePref.value = next;
   persistPrefs();
+}
+
+function updateClickThroughDim(next: boolean) {
+  clickThroughDim.value = next;
+  persistPrefs();
+}
+
+function updateLyricSubMode(next: LyricSubMode) {
+  lyricSubMode.value = next;
+  syncLyricSnapshot(getLivePosSecs(), true);
+  persistPrefs();
+}
+
+const QUOTE_STYLE_LABELS: Record<LyricQuoteStyle, string> = {
+  replay: "流光海报",
+  vinyl: "焦点黑胶",
+  ticket: "磁带票根",
+};
+
+function updateLyricQuoteStyle(next: LyricQuoteStyle) {
+  lyricQuoteStyle.value = next;
+  persistPrefs();
+  flashSoundToast(`金句版式 · ${QUOTE_STYLE_LABELS[next]}`);
+}
+
+async function handleExportLyricQuote(indices: number[], textOnly: boolean) {
+  const all = lyricLines.value;
+  const uniqueSorted = Array.from(new Set(indices))
+    .filter((i) => Number.isInteger(i) && i >= 0 && i < all.length)
+    .sort((a, b) => a - b)
+    .slice(0, 4);
+  if (uniqueSorted.length === 0) return;
+
+  const picked: LyricQuoteLineInput[] = uniqueSorted.map((i) => {
+    const line = all[i];
+    const subText =
+      lyricSubMode.value === "off"
+        ? undefined
+        : lyricSubMode.value === "roma"
+          ? line.romaText || line.subText
+          : line.subText;
+    return {
+      text: line.text,
+      subText,
+    };
+  });
+
+  if (textOnly) {
+    const ok = await copyLyricQuoteText(picked, mediaInfo.value.title, mediaInfo.value.artist);
+    flashSoundToast(ok ? "已复制歌词金句" : "复制失败");
+    return;
+  }
+
+  try {
+    const primaryHex = albumAccent.value?.darkHex ?? panelAccent.value.hex;
+    const secondaryHex = albumAccent.value?.darkSecondaryHex ?? "#a855f7";
+    const res = await exportLyricQuoteCard({
+      lines: picked,
+      title: mediaInfo.value.title || "正在播放",
+      artist: mediaInfo.value.artist,
+      album: mediaInfo.value.album,
+      sourceApp: mediaInfo.value.sourceApp,
+      timestampSecs: all[uniqueSorted[0]].time,
+      coverDataUrl: mediaInfo.value.coverDataUrl,
+      primaryHex,
+      secondaryHex,
+      theme: theme.value,
+      style: lyricQuoteStyle.value,
+      combo: combo.value,
+      bestCombo: todayRecord.value.best,
+      flowSeconds: todayRecord.value.flowSeconds,
+    });
+    flashSoundToast(res === "copied" ? "已复制金句卡" : "已保存金句卡");
+  } catch {
+    flashSoundToast("金句卡生成失败");
+  }
+}
+
+async function updateHotkeyMode(next: InteractionStatusPayload["hotkeyMode"]) {
+  try {
+    await invoke("set_hotkey_mode", { mode: next });
+    hotkeyMode.value = next;
+  } catch {
+    flashSoundToast("快捷键设置暂不可用");
+  }
+}
+
+async function handleImportLocalLrc(rawText: string, fileName: string) {
+  const candidate = importLocalLrcText(rawText, fileName);
+  if (!candidate) {
+    flashSoundToast("LRC 文件为空或格式不受支持");
+    return;
+  }
+  lyricStatus.value = "matched";
+  lyricCandidates.value = [candidate, ...lyricCandidates.value];
+  lyricCandidateIdx.value = 0;
+  setTrackLyricChoice(mediaInfo.value.title, mediaInfo.value.artist, candidate.id);
+  pinTrackLyricCandidates(mediaInfo.value.title, mediaInfo.value.artist, lyricCandidates.value, candidate.id);
+  lyricSyncVersion.value += 1;
+  syncLyricSnapshot(getLivePosSecs(), true);
+  flashSoundToast("已导入本地歌词");
 }
 
 function updateAutoDim(next: boolean) {
@@ -1102,6 +1255,7 @@ function selectCustomPack() {
   if (volume.value === 0) volume.value = 0.45;
   persistPrefs();
   audioEngine.play("char", "pack", volume.value, Math.max(1, combo.value), 0);
+  window.setTimeout(() => audioEngine.playRelease("char", "pack", volume.value, 0), 65);
   flashSoundToast(`真实采样 · ${customPack.value.name}`);
 }
 
@@ -1212,6 +1366,18 @@ function selectJazzMode() {
     audioEngine.play("enter", "synth", volume.value, Math.max(1, combo.value));
     currentChord.value = audioEngine.getCurrentChordName();
     flashSoundToast(`爵士和弦 · ${currentChord.value}`);
+  }
+}
+
+function selectSoundMode(mode: SoundMode) {
+  if (mode === "pack" && !customPack.value) return;
+  soundMode.value = mode;
+  if (mode !== "mute") lastActiveSound.value = mode;
+  if (volume.value < 0.01) volume.value = 0.45;
+  persistPrefs();
+  if (mode !== "mute") {
+    audioEngine.play("char", mode, volume.value, Math.max(1, combo.value));
+    window.setTimeout(() => audioEngine.playRelease("char", mode, volume.value, 0), 65);
   }
 }
 
@@ -1523,6 +1689,16 @@ watch([ambienceMode, soundMode, () => volume.value > 0.01], () => {
 });
 
 onMounted(async () => {
+  themeMediaQuery = window.matchMedia("(prefers-color-scheme: light)");
+  systemPrefersLight.value = themeMediaQuery.matches;
+  themeMediaQueryListener = (event) => {
+    systemPrefersLight.value = event.matches;
+  };
+  themeMediaQuery.addEventListener("change", themeMediaQueryListener);
+  preloadTimer = window.setTimeout(() => {
+    void audioEngine.preloadAllBuiltinPresets();
+    preloadTimer = null;
+  }, 2200);
   syncAudioFeedbackState();
   window.addEventListener("keydown", onLocalKeydown);
   window.addEventListener("resize", onWindowResize);
@@ -1620,6 +1796,7 @@ onMounted(async () => {
     altOverride.value = status.altOverride;
     codeOnly.value = status.codeOnly;
     autostart.value = status.autostart;
+    hotkeyMode.value = status.hotkeyMode;
   } catch {
     // ignore
   }
@@ -1711,6 +1888,7 @@ onMounted(async () => {
       altOverride.value = ev.payload.altOverride;
       codeOnly.value = ev.payload.codeOnly;
       autostart.value = ev.payload.autostart;
+      hotkeyMode.value = ev.payload.hotkeyMode;
     })
   );
   unlisteners.push(
@@ -1781,6 +1959,10 @@ onBeforeUnmount(() => {
   if (lyricMilestoneTimer !== null) window.clearTimeout(lyricMilestoneTimer);
   if (soundToastTimer !== null) window.clearTimeout(soundToastTimer);
   if (volTimer !== null) window.clearTimeout(volTimer);
+  if (preloadTimer !== null) window.clearTimeout(preloadTimer);
+  if (themeMediaQuery && themeMediaQueryListener) {
+    themeMediaQuery.removeEventListener("change", themeMediaQueryListener);
+  }
   if (snapTimer !== null) window.clearTimeout(snapTimer);
   if (resizeSyncTimer !== null) window.clearTimeout(resizeSyncTimer);
   if (vuPeakHoldTimer !== null) window.clearTimeout(vuPeakHoldTimer);
@@ -1817,7 +1999,13 @@ function vuCellClass(index: number): string {
   <!-- 顶部主控区滚轮调节敲键音量（抽屉内不触发） + 右键原生菜单 + 空闲 15s 自动淡隐 -->
   <div
     class="group h-full w-full p-[5px] select-none transition-opacity"
-    :class="effectiveDimmed ? 'opacity-45 duration-500' : 'opacity-100 duration-100'"
+    :class="
+      effectiveDimmed
+        ? 'opacity-45 duration-500'
+        : clickThroughDimmed
+          ? 'opacity-[0.72] duration-200'
+          : 'opacity-100 duration-100'
+    "
     @mouseenter="onMouseEnterRoot"
     @mouseleave="onMouseLeaveRoot"
     @contextmenu.prevent="openContextMenu"
@@ -1928,6 +2116,7 @@ function vuCellClass(index: number): string {
               :now-playing-line="nowPlayingLine"
               :milestone-flash="lyricMilestoneFlash"
               :get-lyric-clock="getLyricClockSecs"
+              :sync-version="lyricSyncVersion"
               size="pill"
             />
           </div>
@@ -2272,6 +2461,7 @@ function vuCellClass(index: number): string {
                   :now-playing-line="nowPlayingLine"
                   :milestone-flash="lyricMilestoneFlash"
                   :get-lyric-clock="getLyricClockSecs"
+                  :sync-version="lyricSyncVersion"
                   size="hud"
                 />
               </div>
@@ -2606,6 +2796,14 @@ function vuCellClass(index: number): string {
           :today="todayRecord"
           :week="weekStats"
           :theme="theme"
+          :theme-pref="themePref"
+          :click-through-dim="clickThroughDim"
+          :hotkey-mode="hotkeyMode"
+          :lyric-sub-mode="lyricSubMode"
+          :lyric-quote-style="lyricQuoteStyle"
+          :has-translation="activeLyricHasTranslation"
+          :has-romaji="activeLyricHasRomaji"
+          :lyric-candidate="activeLyricCandidate"
           :accent-hex="panelAccent.hex"
           :accent-ink="panelAccent.ink"
           :accent-bg="panelAccent.bg"
@@ -2650,6 +2848,11 @@ function vuCellClass(index: number): string {
           @close="toggleStatsDrawer"
           @reset-today="resetTodayData"
           @update:theme="updateTheme"
+          @update:click-through-dim="updateClickThroughDim"
+          @update:hotkey-mode="updateHotkeyMode"
+          @update:lyric-sub-mode="updateLyricSubMode"
+          @update:lyric-quote-style="updateLyricQuoteStyle"
+          @export-lyric-quote="handleExportLyricQuote"
           @update:auto-dim="updateAutoDim"
           @update:code-only="updateCodeOnly"
           @update:autostart="updateAutostart"
@@ -2674,6 +2877,8 @@ function vuCellClass(index: number): string {
           @cycle-lyric-candidate="cycleLyricCandidate"
           @manual-search-lyrics="handleManualSearchLyrics"
           @refresh-lyrics="refreshLyrics"
+          @import-local-lrc="handleImportLocalLrc"
+          @select-sound-mode="selectSoundMode"
           @cycle-focus-tape-mins="cycleFocusTapeMins"
           @toggle-focus-tape="toggleFocusTape"
           @toggle-focus-tape-pause="toggleFocusTapePause"

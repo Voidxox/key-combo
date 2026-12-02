@@ -11,6 +11,7 @@ const props = defineProps<{
   nowPlayingLine?: string;
   size?: "hud" | "pill" | "panel";
   milestoneFlash?: boolean;
+  syncVersion?: number;
   /** 统一权威歌词时钟（秒，已含 lookahead 与用户偏移），彻底消除组件内双时钟漂移 */
   getLyricClock?: () => number;
 }>();
@@ -125,10 +126,6 @@ const timedTokens = computed<TimedToken[]>(() => {
     };
   });
 });
-
-const karaokeFullText = computed(() =>
-  timedTokens.value.length > 0 ? timedTokens.value.map((t) => t.text).join("") : props.snap.current
-);
 
 const kineticStaggerMs = computed(() => {
   const n = Math.max(1, timedTokens.value.length);
@@ -413,6 +410,17 @@ function onVisibilityChange() {
 }
 
 watch(
+  () => props.syncVersion,
+  () => {
+    if (props.snap.isInterlude || !props.snap.current) return;
+    const elapsedSec = readElapsedSec();
+    const p = Math.min(1, Math.max(0, (elapsedSec * 1000) / Math.max(500, lineDurationMs)));
+    applyProgressToDom(elapsedSec, p, 0);
+    if (props.isPlaying) startOrSyncRaf();
+  }
+);
+
+watch(
   () => [props.snap.index, props.snap.current, props.snap.isInterlude],
   () => {
     if (props.snap.isInterlude || !props.snap.current) {
@@ -608,7 +616,12 @@ onBeforeUnmount(() => {
                   ><span
                     aria-hidden="true"
                     class="lyric-k-fill pointer-events-none absolute top-0 left-0 whitespace-pre"
-                    >{{ karaokeFullText }}</span
+                    ><span
+                      v-for="(tok, idx) in timedTokens"
+                      :key="idx"
+                      class="inline whitespace-pre"
+                      >{{ tok.text }}</span
+                    ></span
                   >
                 </span>
               </template>

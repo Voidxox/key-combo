@@ -29,6 +29,7 @@ pub struct NeteaseLyricCandidate {
     pub yrc: String,
     pub lrc: String,
     pub tlyric: String,
+    pub romalrc: String,
 }
 
 #[cfg(windows)]
@@ -198,6 +199,8 @@ struct LyricRoot {
     lrc: Option<LyricField>,
     tlyric: Option<LyricField>,
     yrc: Option<LyricField>,
+    romalrc: Option<LyricField>,
+    yromalrc: Option<LyricField>,
 }
 
 #[derive(Deserialize)]
@@ -394,6 +397,12 @@ pub fn search_netease_candidates(
         let yrc = lroot.yrc.and_then(|f| f.lyric).unwrap_or_default();
         let lrc = lroot.lrc.and_then(|f| f.lyric).unwrap_or_default();
         let tlyric = lroot.tlyric.and_then(|f| f.lyric).unwrap_or_default();
+        let romalrc = lroot
+            .romalrc
+            .and_then(|f| f.lyric)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| lroot.yromalrc.and_then(|f| f.lyric))
+            .unwrap_or_default();
 
         if !yrc.trim().is_empty() || !lrc.trim().is_empty() {
             results.push(NeteaseLyricCandidate {
@@ -405,9 +414,26 @@ pub fn search_netease_candidates(
                 yrc,
                 lrc,
                 tlyric,
+                romalrc,
             });
         }
     }
 
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{normalize_token, percent_encode_utf8};
+
+    #[test]
+    fn percent_encode_keeps_safe_ascii_and_encodes_utf8() {
+        assert_eq!(percent_encode_utf8("AZaz09-_.~"), "AZaz09-_.~");
+        assert_eq!(percent_encode_utf8("中文"), "%E4%B8%AD%E6%96%87");
+    }
+
+    #[test]
+    fn normalize_token_keeps_only_lowercase_alphanumeric() {
+        assert_eq!(normalize_token("Foo-中文! 42"), "foo中文42");
+    }
 }

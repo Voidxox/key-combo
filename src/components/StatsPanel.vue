@@ -11,6 +11,7 @@ import {
   Music2,
   Pause,
   Play,
+  Quote,
   RotateCcw,
   Search,
   ShieldCheck,
@@ -29,6 +30,7 @@ import type {
   LyricLine,
   LyricLookupStatus,
   LyricMotionStyle,
+  LyricSubMode,
   LyricSnapshot,
 } from "../utils/lyricsClient";
 import {
@@ -41,6 +43,7 @@ import {
   type DaySummary,
 } from "../utils/statsStore";
 import { exportDailyShareCard } from "../utils/shareCard";
+import type { LyricQuoteStyle } from "../utils/lyricQuoteCard";
 
 export interface MediaInfo {
   title: string;
@@ -60,11 +63,20 @@ export interface MediaInfo {
 type PanelTab = "music" | "rhythm" | "focus" | "settings";
 type ChartView = "24h" | "7d";
 type ChassisTheme = "obsidian" | "field";
+type ThemePref = "auto" | ChassisTheme;
+type HotkeyMode = "ctrl_alt" | "ctrl_shift_alt" | "off";
 
 const props = defineProps<{
   today: DailyRecord;
   week: DaySummary[];
   theme: ChassisTheme;
+  themePref: ThemePref;
+  hotkeyMode: HotkeyMode;
+  clickThroughDim: boolean;
+  lyricSubMode: LyricSubMode;
+  lyricQuoteStyle: LyricQuoteStyle;
+  hasTranslation: boolean;
+  hasRomaji: boolean;
   accentHex: string;
   accentInk: string;
   accentBg: string;
@@ -79,6 +91,7 @@ const props = defineProps<{
   hasSyncedLyrics: boolean;
   lyricLines: LyricLine[];
   lyricCandidates: LyricCandidate[];
+  lyricCandidate: LyricCandidate | null;
   lyricSnap: LyricSnapshot;
   lyricStatus: "idle" | "loading" | LyricLookupStatus;
   lyricSourceLabel: string;
@@ -111,7 +124,13 @@ const props = defineProps<{
 const emit = defineEmits<{
   close: [];
   resetToday: [];
-  "update:theme": [value: ChassisTheme];
+  "update:theme": [value: ThemePref];
+  "update:themePref": [value: ThemePref];
+  "update:hotkeyMode": [value: HotkeyMode];
+  "update:clickThroughDim": [value: boolean];
+  "update:lyricSubMode": [value: LyricSubMode];
+  "update:lyricQuoteStyle": [value: LyricQuoteStyle];
+  exportLyricQuote: [indices: number[], textOnly: boolean];
   "update:autoDim": [value: boolean];
   "update:codeOnly": [value: boolean];
   "update:autostart": [value: boolean];
@@ -123,6 +142,8 @@ const emit = defineEmits<{
   importSoundPack: [files: FileList | File[]];
   clearSoundPack: [];
   selectCustomPack: [];
+  selectSoundMode: [mode: SoundMode];
+  importLocalLrc: [rawText: string, fileName: string];
   "update:showLyrics": [value: boolean];
   "update:lyricStyle": [value: LyricMotionStyle];
   "update:dynamicColor": [value: boolean];
@@ -155,10 +176,14 @@ const showTrackBoard = ref(false);
 const lyricSheetOpen = ref(false);
 const candidatePickerOpen = ref(false);
 const manualSearchOpen = ref(false);
+const quotePickerOpen = ref(false);
+const selectedQuoteIndices = ref<number[]>([]);
+const quoteFeedback = ref<"idle" | "done">("idle");
 const calibrationScope = ref<"track" | "player">("track");
 const manualQuery = ref("");
 const packInputRef = ref<HTMLInputElement | null>(null);
 const packDragOver = ref(false);
+const lyricDragOver = ref(false);
 const lyricListRef = ref<HTMLElement | null>(null);
 
 function triggerPackImport() {
@@ -182,6 +207,13 @@ async function onPackDrop(ev: DragEvent) {
     emit("importSoundPack", files);
   }
 }
+
+async function onLocalLrcDrop(ev: DragEvent) {
+  lyricDragOver.value = false;
+  const file = ev.dataTransfer?.files[0];
+  if (!file || !/\.(lrc|txt)$/i.test(file.name) || file.size > 256 * 1024) return;
+  emit("importLocalLrc", await file.text(), file.name);
+}
 const userBrowsingLyrics = ref(false);
 const seekHoverRatio = ref<number | null>(null);
 const seekDragging = ref(false);
@@ -192,11 +224,69 @@ const activeScopeOffset = computed(() =>
 );
 
 let browseResumeTimer: number | null = null;
+let quoteFeedbackTimer: number | null = null;
+let quoteCloseTimer: number | null = null;
 
 function openLyricSheet() {
   lyricSheetOpen.value = true;
   candidatePickerOpen.value = false;
+  quotePickerOpen.value = false;
+  selectedQuoteIndices.value = [];
   void nextTick(() => scrollActiveLyricIntoView("auto"));
+}
+
+function toggleQuotePicker() {
+  if (!props.hasSyncedLyrics) return;
+  quotePickerOpen.value = !quotePickerOpen.value;
+  if (quotePickerOpen.value) {
+    candidatePickerOpen.value = false;
+    manualSearchOpen.value = false;
+    userBrowsingLyrics.value = true;
+    if (browseResumeTimer !== null) {
+      window.clearTimeout(browseResumeTimer);
+      browseResumeTimer = null;
+    }
+    const defaultIdx =
+      props.lyricSnap.index >= 0 && props.lyricSnap.index < props.lyricLines.length
+        ? props.lyricSnap.index
+        : 0;
+    selectedQuoteIndices.value = [defaultIdx];
+  } else {
+    selectedQuoteIndices.value = [];
+    userBrowsingLyrics.value = false;
+  }
+}
+
+function toggleQuoteLineSelection(idx: number) {
+  const cur = selectedQuoteIndices.value;
+  const pos = cur.indexOf(idx);
+  if (pos >= 0) {
+    selectedQuoteIndices.value = cur.filter((v) => v !== idx);
+  } else if (cur.length >= 4) {
+    selectedQuoteIndices.value = [...cur.slice(1), idx].sort((a, b) => a - b);
+  } else {
+    selectedQuoteIndices.value = [...cur, idx].sort((a, b) => a - b);
+  }
+}
+
+function handleQuickQuoteLine(idx: number, ev: MouseEvent) {
+  emit("exportLyricQuote", [idx], ev.shiftKey);
+}
+
+function submitSelectedQuote(textOnly: boolean) {
+  if (selectedQuoteIndices.value.length === 0) return;
+  emit("exportLyricQuote", [...selectedQuoteIndices.value], textOnly);
+  quoteFeedback.value = "done";
+  if (quoteFeedbackTimer !== null) window.clearTimeout(quoteFeedbackTimer);
+  quoteFeedbackTimer = window.setTimeout(() => {
+    quoteFeedback.value = "idle";
+  }, 1400);
+  if (quoteCloseTimer !== null) window.clearTimeout(quoteCloseTimer);
+  quoteCloseTimer = window.setTimeout(() => {
+    quotePickerOpen.value = false;
+    selectedQuoteIndices.value = [];
+    userBrowsingLyrics.value = false;
+  }, 420);
 }
 
 function toggleManualSearch() {
@@ -247,9 +337,20 @@ function handleTapSyncLine(line: LyricLine) {
   emit("syncLyricToLine", line.time, calibrationScope.value);
 }
 
+function cycleLyricSubMode() {
+  const options: LyricSubMode[] = [
+    ...(props.hasTranslation ? ["trans" as const] : []),
+    ...(props.hasRomaji ? ["roma" as const] : []),
+    "off",
+  ];
+  const index = options.indexOf(props.lyricSubMode);
+  emit("update:lyricSubMode", options[(index + 1 + options.length) % options.length]);
+}
+
 function onLyricListUserInteract() {
   userBrowsingLyrics.value = true;
   if (browseResumeTimer !== null) window.clearTimeout(browseResumeTimer);
+  if (quotePickerOpen.value) return;
   browseResumeTimer = window.setTimeout(() => {
     userBrowsingLyrics.value = false;
   }, 3500);
@@ -280,6 +381,8 @@ watch(
   () => {
     candidatePickerOpen.value = false;
     manualSearchOpen.value = false;
+    quotePickerOpen.value = false;
+    selectedQuoteIndices.value = [];
     userBrowsingLyrics.value = false;
   }
 );
@@ -293,6 +396,18 @@ let resetArmTimer: number | null = null;
 let resetDoneTimer: number | null = null;
 
 const isLight = computed(() => props.theme === "field");
+const hotkeyPrefix = computed(() =>
+  props.hotkeyMode === "ctrl_shift_alt" ? "Ctrl+Shift+Alt" : "Ctrl+Alt"
+);
+const directSoundModes: { id: SoundMode; label: string }[] = [
+  { id: "thock", label: "麻将" },
+  { id: "topre", label: "电容" },
+  { id: "panda", label: "熊猫" },
+  { id: "creamy", label: "奶油" },
+  { id: "zen", label: "木鱼" },
+  { id: "synth", label: "爵士" },
+  { id: "mute", label: "静音" },
+];
 const currentHour = computed(() => new Date().getHours());
 const hourMax = computed(() => Math.max(1, ...props.today.hourly));
 const weekMax = computed(() => Math.max(1, ...props.week.map((d) => d.total)));
@@ -481,6 +596,8 @@ onBeforeUnmount(() => {
   if (resetArmTimer !== null) window.clearTimeout(resetArmTimer);
   if (resetDoneTimer !== null) window.clearTimeout(resetDoneTimer);
   if (browseResumeTimer !== null) window.clearTimeout(browseResumeTimer);
+  if (quoteFeedbackTimer !== null) window.clearTimeout(quoteFeedbackTimer);
+  if (quoteCloseTimer !== null) window.clearTimeout(quoteCloseTimer);
 });
 </script>
 
@@ -491,7 +608,7 @@ onBeforeUnmount(() => {
     :class="isLight ? 'border-black/[0.08] bg-black/[0.02]' : 'border-white/[0.08] bg-black/[0.22]'"
     @dblclick.stop
   >
-    <!-- 顶栏：4-Tab 分段导航 + 战报导出 + 收起 -->
+    <!-- 顶栏：4-Tab 分段导航 + 节律卡导出 + 收起 -->
     <div class="flex h-[24px] shrink-0 items-center justify-between">
       <div
         class="flex items-center rounded-[7px] p-[2px]"
@@ -540,13 +657,13 @@ onBeforeUnmount(() => {
                 ? 'border border-black/[0.08] bg-white/80 text-zinc-700 hover:bg-white'
                 : 'border border-white/[0.08] bg-white/[0.06] text-zinc-300 hover:bg-white/[0.12] hover:text-white'
           "
-          title="生成含今日提速神曲与专辑封面的心流战报图"
+          title="生成今日编码节律卡（含 24 小时节律、近 7 日趋势与提速曲目）"
           @click.stop="handleShareCard"
         >
           <Check v-if="shareState !== 'idle'" class="h-3 w-3" />
           <Copy v-else class="h-3 w-3" />
           <span>{{
-            shareState === "copied" ? "已复制" : shareState === "downloaded" ? "已保存" : "战报"
+            shareState === "copied" ? "已复制" : shareState === "downloaded" ? "已保存" : "节律卡"
           }}</span>
         </button>
 
@@ -891,12 +1008,20 @@ onBeforeUnmount(() => {
       <!-- 沉浸全曲歌词台（点击词台展开：点句跳唱 + 多候选直选 + 自定义搜词 + ±0.2s 精细校准 + 动效切换） -->
       <div
         v-if="lyricSheetOpen"
+        :style="lyricDragOver ? { borderColor: accentHex } : undefined"
         class="mt-1.5 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[9px] border"
         :class="
-          isLight
-            ? 'border-black/[0.08] bg-white/85'
-            : 'border-white/[0.08] bg-black/[0.28]'
+          lyricDragOver
+            ? isLight
+              ? 'bg-white/95'
+              : 'bg-black/[0.4]'
+            : isLight
+              ? 'border-black/[0.08] bg-white/85'
+              : 'border-white/[0.08] bg-black/[0.28]'
         "
+        @dragover.prevent="lyricDragOver = true"
+        @dragleave="lyricDragOver = false"
+        @drop.prevent="onLocalLrcDrop"
       >
         <!-- 顶工具栏：返回 + 词源直选 + 搜词 + 4套动效 -->
         <div
@@ -922,7 +1047,7 @@ onBeforeUnmount(() => {
             <button
               v-if="lyricCandidates.length > 0"
               type="button"
-              class="tactile-btn font-tech max-w-[122px] truncate rounded-[5px] px-1.5 py-[2px] text-[8.5px] leading-none font-medium transition-colors"
+              class="tactile-btn font-tech max-w-[84px] truncate rounded-[5px] px-1.5 py-[2px] text-[8.5px] leading-none font-medium transition-colors"
               :style="
                 candidatePickerOpen
                   ? { backgroundColor: accentHex, color: accentInk }
@@ -935,6 +1060,7 @@ onBeforeUnmount(() => {
               @click.stop="
                 candidatePickerOpen = !candidatePickerOpen;
                 manualSearchOpen = false;
+                quotePickerOpen = false;
               "
             >
               {{ lyricSourceLabel || "已匹配"
@@ -955,11 +1081,44 @@ onBeforeUnmount(() => {
                     : 'text-zinc-400 hover:bg-white/[0.10] hover:text-white'
               "
               title="自定义关键词精准搜词"
-              @click.stop="toggleManualSearch"
+              @click.stop="
+                quotePickerOpen = false;
+                toggleManualSearch();
+              "
             >
               <Search class="h-2.5 w-2.5" />
             </button>
+
+            <button
+              v-if="hasSyncedLyrics"
+              type="button"
+              class="tactile-btn flex h-[18px] shrink-0 items-center gap-0.5 rounded-[5px] px-1.5 text-[8.5px] leading-none font-medium transition-colors"
+              :style="
+                quotePickerOpen
+                  ? { backgroundColor: accentHex, color: accentInk }
+                  : {
+                      color: accentHex,
+                      backgroundColor: isLight ? `${accentHex}12` : `${accentHex}1c`,
+                    }
+              "
+              :title="quotePickerOpen ? '退出多句金句选择' : '多选 1~4 句歌词生成 Apple Music 年度报告风金句卡'"
+              @click.stop="toggleQuotePicker"
+            >
+              <Quote class="h-2.5 w-2.5" />
+              <span>{{ quotePickerOpen ? "取消" : "金句" }}</span>
+            </button>
           </div>
+
+          <button
+            v-if="hasTranslation || hasRomaji"
+            type="button"
+            class="tactile-btn shrink-0 rounded-[4px] px-1.5 py-[2px] text-[8.5px] leading-none font-semibold"
+            :style="{ color: accentHex, backgroundColor: isLight ? `${accentHex}12` : `${accentHex}20` }"
+            title="切换歌词译文、罗马音或关闭副行"
+            @click.stop="cycleLyricSubMode"
+          >
+            {{ lyricSubMode === 'trans' ? '译' : lyricSubMode === 'roma' ? '音' : '关' }}
+          </button>
 
           <div
             class="flex shrink-0 items-center gap-[2px] rounded-[5px] p-[1.5px]"
@@ -1090,29 +1249,62 @@ onBeforeUnmount(() => {
             v-for="(line, idx) in lyricLines"
             :key="`${idx}-${line.time}`"
             :data-lyric-idx="idx"
-            class="group/line flex w-full items-center gap-1 rounded-[6px] px-1.5 py-1 transition-all duration-150"
+            class="group/line flex w-full items-center gap-1 rounded-[6px] border px-1.5 py-1 transition-all duration-150"
             :style="
-              idx === lyricSnap.index
+              quotePickerOpen && selectedQuoteIndices.includes(idx)
                 ? {
-                    backgroundColor: isLight ? `${accentHex}14` : `${accentHex}1c`,
+                    borderColor: `${accentHex}66`,
+                    backgroundColor: isLight ? `${accentHex}14` : `${accentHex}22`,
                   }
-                : undefined
+                : !quotePickerOpen && idx === lyricSnap.index
+                  ? {
+                      borderColor: 'transparent',
+                      backgroundColor: isLight ? `${accentHex}14` : `${accentHex}1c`,
+                    }
+                  : undefined
             "
             :class="
-              idx === lyricSnap.index
+              quotePickerOpen && selectedQuoteIndices.includes(idx)
                 ? ''
-                : isLight
-                  ? 'hover:bg-black/[0.045]'
-                  : 'hover:bg-white/[0.05]'
+                : !quotePickerOpen && idx === lyricSnap.index
+                  ? ''
+                  : isLight
+                    ? 'border-transparent hover:bg-black/[0.045]'
+                    : 'border-transparent hover:bg-white/[0.05]'
             "
           >
             <button
               type="button"
               class="flex min-w-0 flex-1 items-start gap-1.5 text-left"
-              :title="`点击跳转到 ${formatTrackTime(Math.max(0, line.time - totalLyricOffsetSecs))}`"
-              @click.stop="handleLyricLineClick(line)"
+              :title="
+                quotePickerOpen
+                  ? selectedQuoteIndices.includes(idx)
+                    ? '点击取消选中此句'
+                    : '点击加入金句卡（最多选 4 句）'
+                  : `点击跳转到 ${formatTrackTime(Math.max(0, line.time - totalLyricOffsetSecs))}`
+              "
+              @click.stop="quotePickerOpen ? toggleQuoteLineSelection(idx) : handleLyricLineClick(line)"
             >
               <span
+                v-if="quotePickerOpen"
+                class="font-tech mt-[2px] flex h-[14px] w-[14px] shrink-0 items-center justify-center rounded-full border text-[8px] font-bold transition-colors"
+                :style="
+                  selectedQuoteIndices.includes(idx)
+                    ? { backgroundColor: accentHex, borderColor: accentHex, color: accentInk }
+                    : undefined
+                "
+                :class="
+                  selectedQuoteIndices.includes(idx)
+                    ? ''
+                    : isLight
+                      ? 'border-black/20 text-transparent'
+                      : 'border-white/20 text-transparent'
+                "
+              >
+                {{ selectedQuoteIndices.includes(idx) ? selectedQuoteIndices.indexOf(idx) + 1 : "" }}
+              </span>
+              <span
+                v-else
                 class="font-tech mt-[2px] w-[28px] shrink-0 text-[8px] leading-tight transition-opacity"
                 :style="idx === lyricSnap.index ? { color: accentHex } : undefined"
                 :class="
@@ -1127,23 +1319,34 @@ onBeforeUnmount(() => {
                 <div
                   class="font-lyric text-[11px] leading-[1.35] transition-colors"
                   :class="
-                    idx === lyricSnap.index
-                      ? isLight
-                        ? 'font-bold text-zinc-950'
-                        : 'font-bold text-white'
-                      : idx < lyricSnap.index
+                    quotePickerOpen
+                      ? selectedQuoteIndices.includes(idx)
                         ? isLight
-                          ? 'text-zinc-400'
-                          : 'text-zinc-500'
+                          ? 'font-bold text-zinc-950'
+                          : 'font-bold text-white'
                         : isLight
                           ? 'text-zinc-700'
                           : 'text-zinc-300'
+                      : idx === lyricSnap.index
+                        ? isLight
+                          ? 'font-bold text-zinc-950'
+                          : 'font-bold text-white'
+                        : idx < lyricSnap.index
+                          ? isLight
+                            ? 'text-zinc-400'
+                            : 'text-zinc-500'
+                          : isLight
+                            ? 'text-zinc-700'
+                            : 'text-zinc-300'
                   "
                 >
                   {{ line.text }}
                 </div>
                 <div
-                  v-if="line.subText"
+                  v-if="
+                    lyricSubMode !== 'off' &&
+                    (lyricSubMode === 'roma' ? Boolean(line.romaText || line.subText) : Boolean(line.subText))
+                  "
                   class="font-lyric mt-[1px] text-[9.5px] leading-[1.3]"
                   :class="
                     idx === lyricSnap.index
@@ -1153,31 +1356,45 @@ onBeforeUnmount(() => {
                       : 'text-zinc-500/80'
                   "
                 >
-                  {{ line.subText }}
+                  {{ lyricSubMode === 'roma' ? line.romaText || line.subText : line.subText }}
                 </div>
               </div>
             </button>
 
-            <!-- 一键跟唱对拍（Tap-to-Sync）：歌手唱到这句第一个字瞬间点击，毫秒级自动算准偏移 -->
-            <button
-              type="button"
-              class="tactile-btn flex h-[18px] shrink-0 items-center gap-0.5 rounded-[4px] px-1 text-[8px] leading-none font-medium opacity-0 transition-opacity group-hover/line:opacity-100"
-              :style="{
-                color: accentHex,
-                backgroundColor: isLight ? `${accentHex}16` : `${accentHex}24`,
-              }"
-              :title="`跟唱对拍：歌手刚唱出这句第一个字时点击，自动校准${calibrationScope === 'player' ? '播放器全局' : '本曲'}偏移`"
-              @click.stop="handleTapSyncLine(line)"
-            >
-              <Crosshair class="h-2.5 w-2.5" />
-              <span>对拍</span>
-            </button>
+            <!-- 悬停操作：极速一键出金句图（Shift+点击复制文字）+ 一键跟唱对拍 -->
+            <div v-if="!quotePickerOpen" class="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/line:opacity-100">
+              <button
+                type="button"
+                class="tactile-btn flex h-[18px] w-[18px] items-center justify-center rounded-[4px]"
+                :style="{
+                  color: accentHex,
+                  backgroundColor: isLight ? `${accentHex}16` : `${accentHex}24`,
+                }"
+                title="一键生成金句卡图片写入剪贴板（Shift+点击复制纯文字）"
+                @click.stop="handleQuickQuoteLine(idx, $event)"
+              >
+                <Quote class="h-2.5 w-2.5" />
+              </button>
+              <button
+                type="button"
+                class="tactile-btn flex h-[18px] items-center gap-0.5 rounded-[4px] px-1 text-[8px] leading-none font-medium"
+                :style="{
+                  color: accentHex,
+                  backgroundColor: isLight ? `${accentHex}16` : `${accentHex}24`,
+                }"
+                :title="`跟唱对拍：歌手刚唱出这句第一个字时点击，自动校准${calibrationScope === 'player' ? '播放器全局' : '本曲'}偏移`"
+                @click.stop="handleTapSyncLine(line)"
+              >
+                <Crosshair class="h-2.5 w-2.5" />
+                <span>对拍</span>
+              </button>
+            </div>
           </div>
           </div>
 
           <!-- 手动滚动浏览时右下角浮现一键回到当前演唱句 -->
           <button
-            v-if="userBrowsingLyrics && lyricSnap.index >= 0"
+            v-if="userBrowsingLyrics && !quotePickerOpen && lyricSnap.index >= 0"
             type="button"
             class="tactile-btn absolute right-2 bottom-2 z-10 rounded-full border px-2 py-0.5 text-[8.5px] leading-tight font-semibold shadow-sm backdrop-blur-xs"
             :style="{
@@ -1233,8 +1450,79 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 底部双层精细同步校准条（本曲 / 播放器全局切换 + 明确方向延后/提前 ±0.1s + Shift ±0.5s） -->
+        <!-- 底部栏：多句金句精选导出条 / 双层精细同步校准条 -->
         <div
+          v-if="quotePickerOpen"
+          class="flex h-[26px] shrink-0 items-center justify-between gap-1 border-t px-2"
+          :class="isLight ? 'border-black/[0.06] bg-black/[0.015]' : 'border-white/[0.06] bg-white/[0.02]'"
+        >
+          <div
+            class="flex items-center rounded-[5px] p-[1.5px]"
+            :class="isLight ? 'bg-black/[0.06]' : 'bg-white/[0.06]'"
+            title="切换歌词金句卡视觉版式"
+          >
+            <button
+              v-for="st in [
+                { id: 'replay', label: '流光' },
+                { id: 'vinyl', label: '黑胶' },
+                { id: 'ticket', label: '票根' },
+              ] as const"
+              :key="st.id"
+              type="button"
+              class="rounded-[3.5px] px-1.5 py-[2px] text-[8.5px] leading-none font-medium transition-colors"
+              :style="
+                lyricQuoteStyle === st.id
+                  ? { backgroundColor: accentHex, color: accentInk }
+                  : undefined
+              "
+              :class="
+                lyricQuoteStyle === st.id
+                  ? ''
+                  : isLight
+                    ? 'text-zinc-600 hover:text-zinc-900'
+                    : 'text-zinc-400 hover:text-zinc-200'
+              "
+              @click.stop="emit('update:lyricQuoteStyle', st.id)"
+            >
+              {{ st.label }}
+            </button>
+          </div>
+
+          <div class="flex items-center gap-1">
+            <span class="font-tech text-[8.5px] text-zinc-500">
+              已选 {{ selectedQuoteIndices.length }}/4
+            </span>
+            <button
+              type="button"
+              :disabled="selectedQuoteIndices.length === 0"
+              class="tactile-btn rounded-[5px] px-1.5 py-[2.5px] text-[8.5px] leading-none font-medium transition-colors disabled:opacity-40"
+              :class="
+                isLight
+                  ? 'bg-black/[0.06] text-zinc-700 hover:bg-black/[0.12]'
+                  : 'bg-white/[0.08] text-zinc-300 hover:bg-white/[0.16] hover:text-white'
+              "
+              title="复制纯文字金句到剪贴板"
+              @click.stop="submitSelectedQuote(true)"
+            >
+              文字
+            </button>
+            <button
+              type="button"
+              :disabled="selectedQuoteIndices.length === 0"
+              class="tactile-btn flex items-center gap-0.5 rounded-[5px] px-2 py-[2.5px] text-[8.5px] leading-none font-semibold transition-colors disabled:opacity-40"
+              :style="{ backgroundColor: accentHex, color: accentInk }"
+              title="渲染 Apple Music 年度报告风高清 PNG 写入剪贴板"
+              @click.stop="submitSelectedQuote(false)"
+            >
+              <Check v-if="quoteFeedback === 'done'" class="h-2.5 w-2.5" />
+              <Copy v-else class="h-2.5 w-2.5" />
+              <span>{{ quoteFeedback === "done" ? "已复制" : "复制金句卡" }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-else
           class="flex h-[26px] shrink-0 items-center justify-between gap-1 border-t px-2"
           :class="isLight ? 'border-black/[0.06] bg-black/[0.015]' : 'border-white/[0.06] bg-white/[0.02]'"
         >
@@ -2065,12 +2353,47 @@ onBeforeUnmount(() => {
         @change="onPackFilesChange"
       />
 
-      <div class="space-y-1">
+      <div class="grid grid-cols-2 gap-1">
         <div
-          class="flex h-[24px] items-center justify-between rounded-[7px] px-2.5"
+          class="col-span-2 grid gap-1 rounded-[7px] border p-1"
+          :class="[
+            customPack ? 'grid-cols-8' : 'grid-cols-7',
+            isLight ? 'border-black/[0.06] bg-black/[0.02]' : 'border-white/[0.06] bg-white/[0.02]',
+          ]"
+        >
+          <button
+            v-for="item in directSoundModes"
+            :key="item.id"
+            type="button"
+            class="tactile-btn rounded-[4px] px-1 py-1 text-[8.5px] leading-none font-medium transition-colors"
+            :style="soundMode === item.id ? { backgroundColor: accentHex, color: accentInk } : undefined"
+            :class="
+              soundMode === item.id
+                ? ''
+                : isLight
+                  ? 'text-zinc-600 hover:bg-black/[0.06]'
+                  : 'text-zinc-400 hover:bg-white/[0.08] hover:text-zinc-200'
+            "
+            @click.stop="emit('selectSoundMode', item.id)"
+          >
+            {{ item.label }}
+          </button>
+          <button
+            v-if="customPack"
+            type="button"
+            class="tactile-btn truncate rounded-[4px] px-1 py-1 text-[8.5px] leading-none font-medium transition-colors"
+            :style="soundMode === 'pack' ? { backgroundColor: accentHex, color: accentInk } : { color: accentHex }"
+            :title="`切换到自定义采样包：${customPack.name}`"
+            @click.stop="emit('selectCustomPack')"
+          >
+            采样
+          </button>
+        </div>
+        <div
+          class="col-span-2 flex h-[24px] items-center justify-between rounded-[7px] px-2.5"
           :class="isLight ? 'bg-white/75' : 'bg-white/[0.035]'"
         >
-          <span class="text-[10.5px]" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">
+          <span class="text-[10px]" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">
             外观材质
           </span>
           <div
@@ -2079,9 +2402,26 @@ onBeforeUnmount(() => {
           >
             <button
               type="button"
-              class="rounded-[4px] px-2 py-[2px] text-[9.5px] leading-none transition-colors"
+              class="rounded-[4px] px-2 py-[2px] text-[9px] leading-none transition-colors"
               :class="
-                theme === 'obsidian'
+                themePref === 'auto'
+                  ? isLight
+                    ? 'bg-white font-medium text-zinc-900 shadow-xs'
+                    : 'bg-white/[0.16] font-medium text-white'
+                  : isLight
+                    ? 'text-zinc-500 hover:text-zinc-900'
+                    : 'text-zinc-400 hover:text-zinc-200'
+              "
+              title="自动跟随 Windows 系统深色/浅色主题"
+              @click.stop="emit('update:theme', 'auto')"
+            >
+              自动
+            </button>
+            <button
+              type="button"
+              class="rounded-[4px] px-2 py-[2px] text-[9px] leading-none transition-colors"
+              :class="
+                themePref === 'obsidian'
                   ? 'bg-zinc-800 font-medium text-white'
                   : isLight
                     ? 'text-zinc-500 hover:text-zinc-900'
@@ -2093,11 +2433,13 @@ onBeforeUnmount(() => {
             </button>
             <button
               type="button"
-              class="rounded-[4px] px-2 py-[2px] text-[9.5px] leading-none transition-colors"
+              class="rounded-[4px] px-2 py-[2px] text-[9px] leading-none transition-colors"
               :class="
-                theme === 'field'
+                themePref === 'field'
                   ? 'bg-white font-medium text-zinc-900 shadow-xs'
-                  : 'text-zinc-400 hover:text-zinc-200'
+                  : isLight
+                    ? 'text-zinc-500 hover:text-zinc-900'
+                    : 'text-zinc-400 hover:text-zinc-200'
               "
               @click.stop="emit('update:theme', 'field')"
             >
@@ -2107,15 +2449,36 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          class="flex h-[24px] items-center justify-between rounded-[7px] px-2.5"
+          class="flex h-[23px] items-center justify-between rounded-[7px] px-2.5"
           :class="isLight ? 'bg-white/75' : 'bg-white/[0.035]'"
+          title="锁定鼠标穿透时自动降至 72% 透明，减少对下方代码的遮挡"
         >
-          <div>
-            <span class="text-[10px]" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">
-              空闲 15s 自动淡隐
-            </span>
-            <span class="ml-1.5 text-[8.5px] text-zinc-500">悬停或敲键唤醒</span>
-          </div>
+          <span class="whitespace-nowrap text-[9.5px]" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">
+            穿透半透
+          </span>
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="clickThroughDim"
+            class="relative h-[15px] w-[28px] shrink-0 rounded-full transition-colors"
+            :style="clickThroughDim ? { backgroundColor: accentHex } : undefined"
+            :class="clickThroughDim ? '' : isLight ? 'bg-zinc-300' : 'bg-zinc-700'"
+            @click.stop="emit('update:clickThroughDim', !clickThroughDim)"
+          >
+            <span
+              class="absolute top-[2px] left-[2px] h-[11px] w-[11px] rounded-full bg-white shadow-xs transition-transform"
+              :class="clickThroughDim ? 'translate-x-[13px]' : 'translate-x-0'"
+            />
+          </button>
+        </div>
+        <div
+          class="flex h-[23px] items-center justify-between rounded-[7px] px-2.5"
+          :class="isLight ? 'bg-white/75' : 'bg-white/[0.035]'"
+          title="空闲 15 秒后淡隐，悬停或敲键时恢复显示"
+        >
+          <span class="whitespace-nowrap text-[9.5px]" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">
+            空闲 15s 淡隐
+          </span>
           <button
             type="button"
             role="switch"
@@ -2133,15 +2496,50 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          class="flex h-[24px] items-center justify-between rounded-[7px] px-2.5"
+          class="col-span-2 flex h-[23px] items-center justify-between rounded-[7px] px-2.5"
           :class="isLight ? 'bg-white/75' : 'bg-white/[0.035]'"
         >
-          <div>
-            <span class="text-[10px]" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">
-              仅在编程软件内生效
-            </span>
-            <span class="ml-1.5 text-[8.5px] text-zinc-500">IDE / 终端</span>
+          <span class="text-[9.5px]" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">全局快捷键</span>
+          <div class="flex items-center gap-0.5 rounded-[5px] p-[1px]" :class="isLight ? 'bg-black/[0.06]' : 'bg-black/45'">
+            <button
+              v-for="mode in [
+                { id: 'ctrl_alt', label: 'Ctrl+Alt' },
+                { id: 'ctrl_shift_alt', label: 'Ctrl+Shift+Alt' },
+                { id: 'off', label: '关闭' },
+              ] as const"
+              :key="mode.id"
+              type="button"
+              class="font-tech rounded-[4px] px-1.5 py-[2px] text-[8.5px] leading-none font-medium transition-colors"
+              :title="
+                mode.id === 'ctrl_shift_alt'
+                  ? '防 IDE 冲突方案：使用 Ctrl+Shift+Alt+L/M/P（避免占用 JetBrains Ctrl+Alt+L 格式化）'
+                  : mode.id === 'ctrl_alt'
+                    ? '默认方案：Ctrl+Alt+L/M/P'
+                    : '关闭全部全局快捷键'
+              "
+              :style="hotkeyMode === mode.id ? { backgroundColor: accentHex, color: accentInk } : undefined"
+              :class="
+                hotkeyMode === mode.id
+                  ? ''
+                  : isLight
+                    ? 'text-zinc-600 hover:text-zinc-900'
+                    : 'text-zinc-400 hover:text-zinc-200'
+              "
+              @click.stop="emit('update:hotkeyMode', mode.id)"
+            >
+              {{ mode.label }}
+            </button>
           </div>
+        </div>
+
+        <div
+          class="flex h-[23px] items-center justify-between rounded-[7px] px-2.5"
+          :class="isLight ? 'bg-white/75' : 'bg-white/[0.035]'"
+          title="仅在前台为编程 IDE 或终端软件时响应敲键计数与音效"
+        >
+          <span class="whitespace-nowrap text-[9.5px]" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">
+            仅 IDE / 终端
+          </span>
           <button
             type="button"
             role="switch"
@@ -2159,17 +2557,17 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          class="flex h-[24px] items-center justify-between rounded-[7px] px-2.5"
+          class="flex h-[23px] items-center justify-between gap-1 rounded-[7px] px-2.5"
           :class="isLight ? 'bg-white/75' : 'bg-white/[0.035]'"
         >
-          <div class="flex items-center gap-2">
-            <span class="text-[10px]" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">
-              开机自启
+          <div class="flex min-w-0 items-center gap-1">
+            <span class="whitespace-nowrap text-[9.5px]" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">
+              自启
             </span>
-            <span class="text-[8.5px] text-zinc-500">· 心流目标</span>
+            <span class="text-[8.5px] text-zinc-500">·</span>
             <button
               type="button"
-              class="font-tech rounded-[4px] border px-1.5 py-[1px] text-[9px] font-semibold transition-colors"
+              class="font-tech shrink-0 rounded-[4px] border px-1.5 py-[1px] text-[8.5px] leading-none font-semibold transition-colors"
               :class="
                 isLight
                   ? 'border-black/[0.10] bg-white text-zinc-800 hover:bg-zinc-50'
@@ -2178,7 +2576,7 @@ onBeforeUnmount(() => {
               title="点击切换每日心流目标时长（30 / 60 / 90 / 120m）"
               @click.stop="emit('cycleFlowGoal')"
             >
-              {{ flowGoalMins }}m
+              目标{{ flowGoalMins }}m
             </button>
           </div>
           <button
@@ -2199,7 +2597,7 @@ onBeforeUnmount(() => {
 
         <!-- 拟真声学引擎（松手回弹 / 空间声像 / Mechvibes 真实采样包导入与拖放） -->
         <div
-          class="flex h-[26px] items-center justify-between gap-1.5 rounded-[7px] border px-2.5 transition-colors"
+          class="col-span-2 flex h-[26px] items-center justify-between gap-1.5 rounded-[7px] border px-2.5 transition-colors"
           :style="packDragOver ? { borderColor: accentHex } : undefined"
           :class="
             packDragOver
@@ -2316,32 +2714,32 @@ onBeforeUnmount(() => {
 
       <!-- 雕刻键帽风快捷键与手势速查卡 -->
       <div
-        class="mt-1 grid grid-cols-3 gap-1.5 rounded-[7px] border px-2 py-1.5 text-[8.5px] leading-tight"
+        class="mt-1 grid grid-cols-3 gap-1.5 rounded-[7px] border px-2 py-1 text-[8.5px] leading-tight"
         :class="
           isLight
             ? 'border-black/[0.06] bg-black/[0.02] text-zinc-600'
             : 'border-white/[0.06] bg-white/[0.02] text-zinc-400'
         "
       >
-        <div class="flex flex-col items-start gap-1">
+        <div class="flex flex-col items-start gap-0.5">
           <kbd
             class="font-tech rounded-[4px] px-1 py-[1px] text-[8px] font-semibold"
             :class="isLight ? 'kbd-chip-light text-zinc-800' : 'kbd-chip-dark text-zinc-100'"
           >
-            Ctrl+Alt+L
+            {{ hotkeyMode === 'off' ? 'OFF' : `${hotkeyPrefix}+L` }}
           </kbd>
           <span class="text-zinc-500">穿透锁 · Alt操控</span>
         </div>
-        <div class="flex flex-col items-start gap-1">
+        <div class="flex flex-col items-start gap-0.5">
           <kbd
             class="font-tech rounded-[4px] px-1 py-[1px] text-[8px] font-semibold"
             :class="isLight ? 'kbd-chip-light text-zinc-800' : 'kbd-chip-dark text-zinc-100'"
           >
-            Ctrl+Alt+M/P
+            {{ hotkeyMode === 'off' ? 'OFF' : `${hotkeyPrefix}+M/P` }}
           </kbd>
           <span class="text-zinc-500">静音 · 灵动胶囊</span>
         </div>
-        <div class="flex flex-col items-start gap-1">
+        <div class="flex flex-col items-start gap-0.5">
           <kbd
             class="font-tech rounded-[4px] px-1 py-[1px] text-[8px] font-semibold"
             :class="isLight ? 'kbd-chip-light text-zinc-800' : 'kbd-chip-dark text-zinc-100'"

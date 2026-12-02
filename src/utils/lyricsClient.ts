@@ -20,10 +20,12 @@ export interface LyricLine {
   endTime?: number; // 秒（YRC 精确结束时间）
   text: string;
   subText?: string; // 双语译文
+  romaText?: string;
   words?: LyricWord[]; // 真逐字时间戳（YRC / Enhanced LRC）
 }
 
-export type LyricSourceKind = "netease-yrc" | "netease-lrc" | "lrclib-elrc" | "lrclib-lrc";
+export type LyricSourceKind = "netease-yrc" | "netease-lrc" | "lrclib-elrc" | "lrclib-lrc" | "local-lrc";
+export type LyricSubMode = "trans" | "roma" | "off";
 
 export interface LyricCandidate {
   id: string;
@@ -56,6 +58,7 @@ export interface LyricSnapshot {
   interludeRemaining: number;
   isInterlude: boolean;
   hasWordSync: boolean;
+  romaText: string;
   words?: LyricWord[];
 }
 
@@ -331,6 +334,41 @@ function mergeTranslationLines(lines: LyricLine[], tlyricRaw?: string) {
   }
 }
 
+function mergeRomajiLines(lines: LyricLine[], romalrcRaw?: string) {
+  if (!romalrcRaw || !romalrcRaw.trim() || lines.length === 0) return;
+  const yrcEntries = /^\[\d+,\d+\]/m.test(romalrcRaw)
+    ? romalrcRaw.split(/\r?\n/).flatMap((raw) => {
+        const match = /^\[(\d+),\d+\](.*)$/.exec(raw.trim());
+        if (!match) return [];
+        const text = match[2].replace(/\(\d+,\d+,\d+\)/g, "").trim();
+        return text ? [{ time: Number(match[1]) / 1000, text }] : [];
+      })
+    : parsePlainLrcEntries(romalrcRaw);
+  yrcEntries.sort((a, b) => a.time - b.time);
+  let ri = 0;
+  for (const line of lines) {
+    while (ri < yrcEntries.length && yrcEntries[ri].time < line.time - 0.65) ri++;
+    if (ri < yrcEntries.length && Math.abs(yrcEntries[ri].time - line.time) <= 0.65) {
+      line.romaText = yrcEntries[ri].text;
+      ri++;
+    }
+  }
+}
+
+export function importLocalLrcText(rawText: string, fileName: string): LyricCandidate | null {
+  if (new TextEncoder().encode(rawText).byteLength > MAX_RESPONSE_BYTES) return null;
+  const lines = parseLrc(rawText);
+  if (lines.length === 0) return null;
+  return {
+    id: `local:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+    source: "local-lrc",
+    label: "本地 · LRC",
+    detail: fileName,
+    hasWordSync: lines.some((line) => Boolean(line.words?.length)),
+    lines,
+  };
+}
+
 function parsePlainLrcEntries(lrc: string): { time: number; text: string }[] {
   const out: { time: number; text: string }[] = [];
   const timeTagRegex = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g;
@@ -359,7 +397,7 @@ function parsePlainLrcEntries(lrc: string): { time: number; text: string }[] {
 }
 
 /** 解析网易云 YRC 真逐字歌词：[lineStartMs,lineDurMs](wordStartMs,wordDurMs,0)字...（兼容歌词内普通圆括号） */
-export function parseYrc(yrc: string, tlyric?: string): LyricLine[] {
+export function parseYrc(yrc: string, tlyric?: string, romalrc?: string): LyricLine[] {
   const lines: LyricLine[] = [];
   const lineHeadRe = /^\[(\d+),(\d+)\](.+)$/;
   const wordRe = /\((\d+),(\d+),\d+\)((?:(?!\(\d+,\d+,\d+\)).)*)/g;
@@ -404,11 +442,12 @@ export function parseYrc(yrc: string, tlyric?: string): LyricLine[] {
 
   lines.sort((a, b) => a.time - b.time);
   mergeTranslationLines(lines, tlyric);
+  mergeRomajiLines(lines, romalrc);
   return lines;
 }
 
 /** 解析标准 LRC 与 Enhanced LRC (<mm:ss.xx>逐字标签) */
-export function parseLrc(lrc: string, tlyric?: string): LyricLine[] {
+export function parseLrc(lrc: string, tlyric?: string, romalrc?: string): LyricLine[] {
   const rawList: { time: number; text: string; words?: LyricWord[] }[] = [];
   const timeTagRegex = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g;
   const wordTagRegex = /<(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?>/g;
@@ -498,6 +537,7 @@ export function parseLrc(lrc: string, tlyric?: string): LyricLine[] {
   }
 
   mergeTranslationLines(merged, tlyric);
+  mergeRomajiLines(merged, romalrc);
   return merged;
 }
 
@@ -567,6 +607,7 @@ interface NeteaseRawCandidate {
   yrc: string;
   lrc: string;
   tlyric: string;
+  romalrc?: string;
 }
 
 function formatCandidateDetail(name: string, artist: string, candDur: number, targetDur: number): string {
@@ -774,7 +815,7 @@ async function fetchFromNetease(
     // 优先解析网易云真逐字 YRC
     if (item.yrc && item.yrc.trim().length > 10) {
       const yrcSimple = await convertToSimplified(item.yrc);
-      const parsedYrc = parseYrc(yrcSimple, tlyricSimple);
+      const parsedYrc = parseYrc(yrcSimple, tlyricSimple, item.romalrc);
       if (parsedYrc.length >= 2) {
         const hasTrans = parsedYrc.some((l) => Boolean(l.subText));
         out.push({
@@ -795,7 +836,7 @@ async function fetchFromNetease(
     // 回退解析网易云标准 LRC + 翻译
     if (item.lrc && item.lrc.trim().length > 10) {
       const lrcSimple = await convertToSimplified(item.lrc);
-      const parsedLrc = parseLrc(lrcSimple, tlyricSimple);
+      const parsedLrc = parseLrc(lrcSimple, tlyricSimple, item.romalrc);
       if (parsedLrc.length >= 2) {
         const hasTrans = parsedLrc.some((l) => Boolean(l.subText));
         out.push({
@@ -1009,7 +1050,8 @@ export function resolveLyricSnapshot(
   lines: LyricLine[],
   positionSecs: number,
   userOffsetSecs = 0,
-  isWordSyncedHint?: boolean
+  isWordSyncedHint?: boolean,
+  subMode: LyricSubMode = "trans"
 ): LyricSnapshot {
   if (lines.length === 0) {
     return {
@@ -1027,6 +1069,7 @@ export function resolveLyricSnapshot(
       interludeRemaining: 0,
       isInterlude: false,
       hasWordSync: false,
+      romaText: "",
     };
   }
 
@@ -1058,6 +1101,7 @@ export function resolveLyricSnapshot(
       interludeRemaining: remaining,
       isInterlude: true,
       hasWordSync: isWordSyncedTrack,
+      romaText: "",
     };
   }
 
@@ -1095,6 +1139,7 @@ export function resolveLyricSnapshot(
       interludeRemaining: remaining,
       isInterlude: true,
       hasWordSync: Boolean(cur.words && cur.words.length > 0),
+      romaText: cur.romaText ?? "",
     };
   }
 
@@ -1104,7 +1149,8 @@ export function resolveLyricSnapshot(
     index: idx,
     prev: prevLine?.text ?? "",
     current: cur.text,
-    subText: cur.subText ?? "",
+    subText:
+      subMode === "off" ? "" : subMode === "roma" ? cur.romaText || cur.subText || "" : cur.subText ?? "",
     next: nxt?.text ?? "",
     lineStart: cur.time,
     lineDuration: Math.max(1.2, Math.min(14, gapToNext)),
@@ -1115,6 +1161,7 @@ export function resolveLyricSnapshot(
     interludeRemaining: 0,
     isInterlude: false,
     hasWordSync: Boolean(cur.words && cur.words.length > 0),
+    romaText: cur.romaText ?? "",
     words: cur.words,
   };
 }
