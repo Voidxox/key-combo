@@ -213,12 +213,16 @@ export function setTrackLyricOffset(title: string, artist: string, offsetSecs: n
     const raw = localStorage.getItem(OFFSET_KEY);
     const map: Record<string, number> = raw ? (JSON.parse(raw) as Record<string, number>) : {};
     const k = trackCacheKey(title, artist);
-    if (Math.abs(offsetSecs) < 0.01) {
-      delete map[k];
-    } else {
+    delete map[k];
+    if (Math.abs(offsetSecs) >= 0.01) {
       map[k] = Math.round(offsetSecs * 100) / 100;
     }
-    localStorage.setItem(OFFSET_KEY, JSON.stringify(map));
+    const entries = Object.entries(map);
+    if (entries.length > 120) {
+      localStorage.setItem(OFFSET_KEY, JSON.stringify(Object.fromEntries(entries.slice(-120))));
+    } else {
+      localStorage.setItem(OFFSET_KEY, JSON.stringify(map));
+    }
   } catch {
     // ignore
   }
@@ -324,6 +328,12 @@ function mergeTranslationLines(lines: LyricLine[], tlyricRaw?: string) {
     while (ti < tLines.length && tLines[ti].time < line.time - 0.65) {
       ti++;
     }
+    while (
+      ti + 1 < tLines.length &&
+      Math.abs(tLines[ti + 1].time - line.time) < Math.abs(tLines[ti].time - line.time)
+    ) {
+      ti++;
+    }
     if (ti < tLines.length && Math.abs(tLines[ti].time - line.time) <= 0.65) {
       const sub = tLines[ti].text.trim();
       if (sub && sub !== line.text) {
@@ -348,6 +358,12 @@ function mergeRomajiLines(lines: LyricLine[], romalrcRaw?: string) {
   let ri = 0;
   for (const line of lines) {
     while (ri < yrcEntries.length && yrcEntries[ri].time < line.time - 0.65) ri++;
+    while (
+      ri + 1 < yrcEntries.length &&
+      Math.abs(yrcEntries[ri + 1].time - line.time) < Math.abs(yrcEntries[ri].time - line.time)
+    ) {
+      ri++;
+    }
     if (ri < yrcEntries.length && Math.abs(yrcEntries[ri].time - line.time) <= 0.65) {
       line.romaText = yrcEntries[ri].text;
       ri++;
@@ -1150,7 +1166,11 @@ export function resolveLyricSnapshot(
     prev: prevLine?.text ?? "",
     current: cur.text,
     subText:
-      subMode === "off" ? "" : subMode === "roma" ? cur.romaText || cur.subText || "" : cur.subText ?? "",
+      subMode === "off"
+        ? ""
+        : subMode === "roma"
+          ? cur.romaText ?? ""
+          : cur.subText ?? "",
     next: nxt?.text ?? "",
     lineStart: cur.time,
     lineDuration: Math.max(1.2, Math.min(14, gapToNext)),

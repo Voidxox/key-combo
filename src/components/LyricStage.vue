@@ -254,7 +254,7 @@ function computeSweepPx(elapsedSec: number, p: number): number {
   const list = timedTokens.value;
   const len = list.length;
   if (props.styleMode === "karaoke" && len > 0 && tokenBounds.length === len) {
-    if (elapsedSec <= list[0].startSec) return 0;
+    if (elapsedSec <= list[0].startSec) return -6;
     const lastIdx = len - 1;
     if (elapsedSec >= list[lastIdx].endSec) {
       return totalTextW + 18;
@@ -262,18 +262,19 @@ function computeSweepPx(elapsedSec: number, p: number): number {
     for (let i = 0; i < len; i++) {
       const tok = list[i];
       if (elapsedSec < tok.startSec) {
-        return i > 0 ? tokenBounds[i - 1].right : 0;
+        return i > 0 ? tokenBounds[i - 1].right : -6;
       }
       if (elapsedSec <= tok.endSec) {
         const dur = Math.max(0.04, tok.endSec - tok.startSec);
         const ratio = Math.min(1, Math.max(0, (elapsedSec - tok.startSec) / dur));
         const b = tokenBounds[i];
-        return b.left + (b.right - b.left) * ratio;
+        const targetRight = i === lastIdx ? b.right + 18 : b.right;
+        return b.left + (targetRight - b.left) * ratio;
       }
     }
     return totalTextW + 18;
   }
-  return p * (totalTextW + 18);
+  return p <= 0 ? -6 : p * (totalTextW + 18);
 }
 
 function applyProgressToDom(elapsedSec: number, p: number, dtSec: number) {
@@ -445,11 +446,20 @@ watch(
 );
 
 watch(
-  () => [props.isPlaying, props.styleMode],
-  () => {
-    if (!props.isPlaying) {
+  () => props.isPlaying,
+  (playing) => {
+    if (!playing) {
       stopRaf();
     } else {
+      resyncLine(true);
+    }
+  }
+);
+
+watch(
+  () => props.styleMode,
+  () => {
+    if (!props.snap.isInterlude && props.snap.current) {
       resyncLine(true);
     }
   }

@@ -610,7 +610,7 @@ class KeyAudioEngine {
 
     const slice = pool[pickIdx];
     const buf = pack.buffers[slice.bufferIdx];
-    if (!buf) return false;
+    if (!buf || slice.offsetSec >= buf.duration - 0.005) return false;
 
     const src = ctx.createBufferSource();
     src.buffer = buf;
@@ -1230,22 +1230,73 @@ class KeyAudioEngine {
       window.clearInterval(this.ambienceTimer);
       this.ambienceTimer = null;
     }
-    if (this.ambienceSource) {
+    const oldSource = this.ambienceSource;
+    const oldMaster = this.ambienceMasterGain;
+    this.ambienceSource = null;
+    this.ambienceMasterGain = null;
+
+    if (oldMaster && this.ctx && this.ctx.state === "running") {
+      // 70ms 柔化淡出再断流，彻底消除切换或关闭氛围底噪时的瞬态爆音（digital pop）
+      const now = this.ctx.currentTime;
       try {
-        this.ambienceSource.stop();
-        this.ambienceSource.disconnect();
+        oldMaster.gain.cancelScheduledValues(now);
+        oldMaster.gain.setValueAtTime(Math.max(0.0008, oldMaster.gain.value), now);
+        oldMaster.gain.exponentialRampToValueAtTime(0.0008, now + 0.07);
       } catch {
         // ignore
       }
-      this.ambienceSource = null;
+      if (oldSource) {
+        try {
+          oldSource.stop(now + 0.075);
+        } catch {
+          // ignore
+        }
+      }
+      window.setTimeout(() => {
+        try {
+          oldSource?.disconnect();
+          oldMaster.disconnect();
+        } catch {
+          // ignore
+        }
+      }, 95);
+      return;
     }
-    if (this.ambienceMasterGain) {
+
+    if (oldSource) {
       try {
-        this.ambienceMasterGain.disconnect();
+        oldSource.stop();
+        oldSource.disconnect();
       } catch {
         // ignore
       }
-      this.ambienceMasterGain = null;
+    }
+    if (oldMaster) {
+      try {
+        oldMaster.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public dispose() {
+    this.ambienceMode = "off";
+    this.stopAmbienceNodes();
+    if (this.deviceChangeListener) {
+      try {
+        navigator.mediaDevices?.removeEventListener("devicechange", this.deviceChangeListener);
+      } catch {
+        // ignore
+      }
+      this.deviceChangeListener = null;
+    }
+    if (this.ctx) {
+      const ctx = this.ctx;
+      this.ctx = null;
+      this.keyBusInput = null;
+      this.panBusPool = [];
+      void ctx.close().catch(() => undefined);
     }
   }
 
@@ -1261,7 +1312,8 @@ class KeyAudioEngine {
       osc.type = "sine";
       osc.frequency.setValueAtTime(freq, t);
       const g = ctx.createGain();
-      g.gain.setValueAtTime(vol * 0.22, t);
+      g.gain.setValueAtTime(0.0008, t);
+      g.gain.linearRampToValueAtTime(vol * 0.22, t + 0.005);
       g.gain.exponentialRampToValueAtTime(0.0008, t + 0.35);
       osc.connect(g);
       g.connect(ctx.destination);
@@ -1277,7 +1329,8 @@ class KeyAudioEngine {
       osc.type = "sine";
       osc.frequency.setValueAtTime(freq, t);
       const g = ctx.createGain();
-      g.gain.setValueAtTime(vol * 0.24, t);
+      g.gain.setValueAtTime(0.0008, t);
+      g.gain.linearRampToValueAtTime(vol * 0.24, t + 0.004);
       g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
       osc.connect(g);
       g.connect(ctx.destination);

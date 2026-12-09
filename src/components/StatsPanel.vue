@@ -181,15 +181,32 @@ const selectedQuoteIndices = ref<number[]>([]);
 const quoteFeedback = ref<"idle" | "done">("idle");
 const calibrationScope = ref<"track" | "player">("track");
 const manualQuery = ref("");
+const manualInputRef = ref<HTMLInputElement | null>(null);
+const lrcInputRef = ref<HTMLInputElement | null>(null);
 const packInputRef = ref<HTMLInputElement | null>(null);
 const packDragOver = ref(false);
 const lyricDragOver = ref(false);
 const lyricListRef = ref<HTMLElement | null>(null);
+const quickQuotedIdx = ref<number | null>(null);
+const currentHour = ref(new Date().getHours());
 
 function triggerPackImport() {
   if (!packInputRef.value) return;
   packInputRef.value.value = "";
   packInputRef.value.click();
+}
+
+function triggerLocalLrcImport() {
+  if (!lrcInputRef.value) return;
+  lrcInputRef.value.value = "";
+  lrcInputRef.value.click();
+}
+
+async function onLocalLrcFileChange(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file || !/\.(lrc|txt)$/i.test(file.name) || file.size > 256 * 1024) return;
+  emit("importLocalLrc", await file.text(), file.name);
 }
 
 function onPackFilesChange(ev: Event) {
@@ -199,6 +216,12 @@ function onPackFilesChange(ev: Event) {
   }
 }
 
+function onPackDragLeave(ev: DragEvent) {
+  const host = ev.currentTarget as HTMLElement | null;
+  if (host && ev.relatedTarget instanceof Node && host.contains(ev.relatedTarget)) return;
+  packDragOver.value = false;
+}
+
 async function onPackDrop(ev: DragEvent) {
   packDragOver.value = false;
   if (!ev.dataTransfer) return;
@@ -206,6 +229,12 @@ async function onPackDrop(ev: DragEvent) {
   if (files.length > 0) {
     emit("importSoundPack", files);
   }
+}
+
+function onLocalLrcDragLeave(ev: DragEvent) {
+  const host = ev.currentTarget as HTMLElement | null;
+  if (host && ev.relatedTarget instanceof Node && host.contains(ev.relatedTarget)) return;
+  lyricDragOver.value = false;
 }
 
 async function onLocalLrcDrop(ev: DragEvent) {
@@ -226,6 +255,37 @@ const activeScopeOffset = computed(() =>
 let browseResumeTimer: number | null = null;
 let quoteFeedbackTimer: number | null = null;
 let quoteCloseTimer: number | null = null;
+let quickQuoteTimer: number | null = null;
+const hourRefreshTimer: number = window.setInterval(() => {
+  const h = new Date().getHours();
+  if (h !== currentHour.value) {
+    currentHour.value = h;
+  }
+}, 30_000);
+
+function handleEscape(): boolean {
+  if (manualSearchOpen.value) {
+    manualSearchOpen.value = false;
+    return true;
+  }
+  if (candidatePickerOpen.value) {
+    candidatePickerOpen.value = false;
+    return true;
+  }
+  if (quotePickerOpen.value) {
+    quotePickerOpen.value = false;
+    selectedQuoteIndices.value = [];
+    userBrowsingLyrics.value = false;
+    return true;
+  }
+  if (lyricSheetOpen.value) {
+    lyricSheetOpen.value = false;
+    return true;
+  }
+  return false;
+}
+
+defineExpose({ handleEscape });
 
 function openLyricSheet() {
   lyricSheetOpen.value = true;
@@ -271,6 +331,11 @@ function toggleQuoteLineSelection(idx: number) {
 
 function handleQuickQuoteLine(idx: number, ev: MouseEvent) {
   emit("exportLyricQuote", [idx], ev.shiftKey);
+  quickQuotedIdx.value = idx;
+  if (quickQuoteTimer !== null) window.clearTimeout(quickQuoteTimer);
+  quickQuoteTimer = window.setTimeout(() => {
+    quickQuotedIdx.value = null;
+  }, 1100);
 }
 
 function submitSelectedQuote(textOnly: boolean) {
@@ -296,6 +361,10 @@ function toggleManualSearch() {
     manualQuery.value = props.mediaInfo.artist
       ? `${props.mediaInfo.title} ${props.mediaInfo.artist}`
       : props.mediaInfo.title;
+    void nextTick(() => {
+      manualInputRef.value?.focus();
+      manualInputRef.value?.select();
+    });
   }
 }
 
@@ -408,7 +477,6 @@ const directSoundModes: { id: SoundMode; label: string }[] = [
   { id: "synth", label: "爵士" },
   { id: "mute", label: "静音" },
 ];
-const currentHour = computed(() => new Date().getHours());
 const hourMax = computed(() => Math.max(1, ...props.today.hourly));
 const weekMax = computed(() => Math.max(1, ...props.week.map((d) => d.total)));
 const weekSum = computed(() => props.week.reduce((acc, d) => acc + d.total, 0));
@@ -592,12 +660,14 @@ function onAmbienceRangeInput(ev: Event) {
 }
 
 onBeforeUnmount(() => {
+  window.clearInterval(hourRefreshTimer);
   if (shareTimer !== null) window.clearTimeout(shareTimer);
   if (resetArmTimer !== null) window.clearTimeout(resetArmTimer);
   if (resetDoneTimer !== null) window.clearTimeout(resetDoneTimer);
   if (browseResumeTimer !== null) window.clearTimeout(browseResumeTimer);
   if (quoteFeedbackTimer !== null) window.clearTimeout(quoteFeedbackTimer);
   if (quoteCloseTimer !== null) window.clearTimeout(quoteCloseTimer);
+  if (quickQuoteTimer !== null) window.clearTimeout(quickQuoteTimer);
 });
 </script>
 
@@ -1009,7 +1079,7 @@ onBeforeUnmount(() => {
       <div
         v-if="lyricSheetOpen"
         :style="lyricDragOver ? { borderColor: accentHex } : undefined"
-        class="mt-1.5 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[9px] border"
+        class="relative mt-1.5 flex min-h-0 flex-1 flex-col overflow-hidden rounded-[9px] border"
         :class="
           lyricDragOver
             ? isLight
@@ -1020,9 +1090,31 @@ onBeforeUnmount(() => {
               : 'border-white/[0.08] bg-black/[0.28]'
         "
         @dragover.prevent="lyricDragOver = true"
-        @dragleave="lyricDragOver = false"
+        @dragleave="onLocalLrcDragLeave"
         @drop.prevent="onLocalLrcDrop"
       >
+        <input
+          ref="lrcInputRef"
+          type="file"
+          accept=".lrc,.txt"
+          class="hidden"
+          @change="onLocalLrcFileChange"
+        />
+
+        <!-- 拖拽本地 .lrc 文件悬浮引导层 -->
+        <div
+          v-if="lyricDragOver"
+          class="pointer-events-none absolute inset-0 z-30 flex items-center justify-center backdrop-blur-[2px]"
+          :class="isLight ? 'bg-white/85' : 'bg-[#101218]/85'"
+        >
+          <div
+            class="flex items-center gap-1.5 rounded-full border border-dashed px-3 py-1.5 text-[10.5px] font-semibold"
+            :style="{ borderColor: accentHex, color: accentHex }"
+          >
+            <Upload class="h-3.5 w-3.5" />
+            <span>松开导入本地 .lrc 歌词</span>
+          </div>
+        </div>
         <!-- 顶工具栏：返回 + 词源直选 + 搜词 + 4套动效 -->
         <div
           class="flex h-[26px] shrink-0 items-center justify-between gap-1 border-b px-2"
@@ -1047,7 +1139,7 @@ onBeforeUnmount(() => {
             <button
               v-if="lyricCandidates.length > 0"
               type="button"
-              class="tactile-btn font-tech max-w-[84px] truncate rounded-[5px] px-1.5 py-[2px] text-[8.5px] leading-none font-medium transition-colors"
+              class="tactile-btn font-tech max-w-[68px] truncate rounded-[5px] px-1.5 py-[2px] text-[8.5px] leading-none font-medium transition-colors"
               :style="
                 candidatePickerOpen
                   ? { backgroundColor: accentHex, color: accentInk }
@@ -1087,6 +1179,20 @@ onBeforeUnmount(() => {
               "
             >
               <Search class="h-2.5 w-2.5" />
+            </button>
+
+            <button
+              type="button"
+              class="tactile-btn flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[5px] transition-colors"
+              :class="
+                isLight
+                  ? 'text-zinc-500 hover:bg-black/[0.06] hover:text-zinc-900'
+                  : 'text-zinc-400 hover:bg-white/[0.10] hover:text-white'
+              "
+              title="导入本地 .lrc 歌词文件（也支持直接拖入词台）"
+              @click.stop="triggerLocalLrcImport"
+            >
+              <Upload class="h-2.5 w-2.5" />
             </button>
 
             <button
@@ -1161,6 +1267,7 @@ onBeforeUnmount(() => {
           :class="isLight ? 'border-black/[0.06] bg-black/[0.02]' : 'border-white/[0.06] bg-white/[0.02]'"
         >
           <input
+            ref="manualInputRef"
             v-model="manualQuery"
             type="text"
             placeholder="输入歌名 歌手，回车立即搜词…"
@@ -1345,7 +1452,7 @@ onBeforeUnmount(() => {
                 <div
                   v-if="
                     lyricSubMode !== 'off' &&
-                    (lyricSubMode === 'roma' ? Boolean(line.romaText || line.subText) : Boolean(line.subText))
+                    (lyricSubMode === 'roma' ? Boolean(line.romaText) : Boolean(line.subText))
                   "
                   class="font-lyric mt-[1px] text-[9.5px] leading-[1.3]"
                   :class="
@@ -1356,7 +1463,7 @@ onBeforeUnmount(() => {
                       : 'text-zinc-500/80'
                   "
                 >
-                  {{ lyricSubMode === 'roma' ? line.romaText || line.subText : line.subText }}
+                  {{ lyricSubMode === 'roma' ? line.romaText : line.subText }}
                 </div>
               </div>
             </button>
@@ -1367,13 +1474,19 @@ onBeforeUnmount(() => {
                 type="button"
                 class="tactile-btn flex h-[18px] w-[18px] items-center justify-center rounded-[4px]"
                 :style="{
-                  color: accentHex,
-                  backgroundColor: isLight ? `${accentHex}16` : `${accentHex}24`,
+                  color: quickQuotedIdx === idx ? '#10b981' : accentHex,
+                  backgroundColor:
+                    quickQuotedIdx === idx
+                      ? 'rgba(16,185,129,0.18)'
+                      : isLight
+                        ? `${accentHex}16`
+                        : `${accentHex}24`,
                 }"
                 title="一键生成金句卡图片写入剪贴板（Shift+点击复制纯文字）"
                 @click.stop="handleQuickQuoteLine(idx, $event)"
               >
-                <Quote class="h-2.5 w-2.5" />
+                <Check v-if="quickQuotedIdx === idx" class="h-2.5 w-2.5" />
+                <Quote v-else class="h-2.5 w-2.5" />
               </button>
               <button
                 type="button"
@@ -1446,6 +1559,20 @@ onBeforeUnmount(() => {
               @click.stop="toggleManualSearch"
             >
               改关键词搜词
+            </button>
+            <button
+              type="button"
+              class="tactile-btn flex items-center gap-1 rounded-[6px] border px-2 py-1 text-[9.5px] font-medium"
+              :class="
+                isLight
+                  ? 'border-black/[0.10] text-zinc-700 hover:bg-black/[0.04]'
+                  : 'border-white/[0.12] text-zinc-300 hover:bg-white/[0.08]'
+              "
+              title="从本地选择 .lrc 文件导入（也支持直接拖拽到此区域）"
+              @click.stop="triggerLocalLrcImport"
+            >
+              <Upload class="h-2.5 w-2.5" />
+              <span>导入 LRC</span>
             </button>
           </div>
         </div>
@@ -2181,9 +2308,19 @@ onBeforeUnmount(() => {
             <span class="truncate" :class="isLight ? 'text-zinc-500' : 'text-zinc-400'">
               伴音 {{ musicFlowPct }}%<template v-if="today.completedTapes > 0"> · 磁带 {{ today.completedTapes }}</template>
             </span>
-            <span class="font-tech shrink-0 font-medium" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">
+            <button
+              type="button"
+              class="font-tech shrink-0 rounded px-1 py-[1px] font-medium transition-colors"
+              :class="
+                isLight
+                  ? 'text-zinc-800 hover:bg-black/[0.06]'
+                  : 'text-zinc-200 hover:bg-white/[0.08]'
+              "
+              title="点击切换每日心流目标时长（30 / 60 / 90 / 120m）"
+              @click.stop="emit('cycleFlowGoal')"
+            >
               {{ formatFlowDuration(today.flowSeconds) }} / {{ flowGoalMins }}m
-            </span>
+            </button>
           </div>
           <div
             class="mt-1.5 h-[4px] w-full overflow-hidden rounded-full"
@@ -2610,7 +2747,7 @@ onBeforeUnmount(() => {
           "
           title="支持点击导入或直接拖入 Mechvibes 声包文件夹 / .wav / .ogg 录音文件"
           @dragover.prevent.stop="packDragOver = true"
-          @dragleave.stop="packDragOver = false"
+          @dragleave.stop="onPackDragLeave"
           @drop.prevent.stop="onPackDrop"
         >
           <div class="flex items-center gap-1">

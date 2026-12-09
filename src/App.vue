@@ -288,10 +288,21 @@ const totalLyricOffsetSecs = computed(
 const activeLyricCandidate = computed<LyricCandidate | null>(
   () => lyricCandidates.value[lyricCandidateIdx.value] ?? null
 );
+const lyricLines = computed(() => activeLyricCandidate.value?.lines ?? []);
 const activeLyricHasWordSync = computed(() => Boolean(activeLyricCandidate.value?.hasWordSync));
 const activeLyricHasTranslation = computed(() => lyricLines.value.some((line) => line.subText));
 const activeLyricHasRomaji = computed(() => lyricLines.value.some((line) => line.romaText));
-const lyricLines = computed(() => activeLyricCandidate.value?.lines ?? []);
+const effectiveLyricSubMode = computed<LyricSubMode>(() => {
+  if (lyricSubMode.value === "off") return "off";
+  if (lyricSubMode.value === "trans") {
+    if (activeLyricHasTranslation.value) return "trans";
+    if (activeLyricHasRomaji.value) return "roma";
+    return "off";
+  }
+  if (activeLyricHasRomaji.value) return "roma";
+  if (activeLyricHasTranslation.value) return "trans";
+  return "off";
+});
 const spectrumActive = ref(false);
 const ambienceMode = ref<AmbienceMode>("off");
 const ambienceVolume = ref(initial.ambienceVol);
@@ -343,6 +354,7 @@ const keyUpSound = ref(initial.keyUpSound);
 const spatialSound = ref(initial.spatialSound);
 const customPack = ref<SoundPackSummary | null>(null);
 const scopeRef = ref<InstanceType<typeof PulseScope> | null>(null);
+const statsPanelRef = ref<InstanceType<typeof StatsPanel> | null>(null);
 
 audioEngine.setKeyUpEnabled(initial.keyUpSound);
 audioEngine.setSpatialEnabled(initial.spatialSound);
@@ -474,6 +486,20 @@ const soundLabel = computed(() => {
   return SOUND_META[soundMode.value].short;
 });
 
+const soundFullLabel = computed(() =>
+  soundMode.value === "pack" && customPack.value
+    ? `自定义采样 · ${customPack.value.name}`
+    : SOUND_META[soundMode.value].full
+);
+
+const hotkeyPrefixLabel = computed(() =>
+  hotkeyMode.value === "ctrl_shift_alt"
+    ? "Ctrl+Shift+Alt"
+    : hotkeyMode.value === "off"
+      ? ""
+      : "Ctrl+Alt"
+);
+
 const nowPlayingLine = computed(() => {
   if (!mediaInfo.value.title) return "";
   return mediaInfo.value.artist
@@ -520,7 +546,7 @@ function syncLyricSnapshot(posSecs: number, force = false) {
     posSecs,
     totalLyricOffsetSecs.value,
     activeLyricHasWordSync.value,
-    lyricSubMode.value
+    effectiveLyricSubMode.value
   );
   const cur = lyricSnap.value;
   if (
@@ -539,7 +565,7 @@ function syncLyricSnapshot(posSecs: number, force = false) {
 }
 
 watch(
-  [showLyrics, () => mediaInfo.value.hasSession, lyricLines, totalLyricOffsetSecs],
+  [showLyrics, () => mediaInfo.value.hasSession, lyricLines, totalLyricOffsetSecs, effectiveLyricSubMode],
   () => {
     syncLyricSnapshot(getLivePosSecs(), true);
   }
@@ -1124,10 +1150,10 @@ async function handleExportLyricQuote(indices: number[], textOnly: boolean) {
   const picked: LyricQuoteLineInput[] = uniqueSorted.map((i) => {
     const line = all[i];
     const subText =
-      lyricSubMode.value === "off"
+      effectiveLyricSubMode.value === "off"
         ? undefined
-        : lyricSubMode.value === "roma"
-          ? line.romaText || line.subText
+        : effectiveLyricSubMode.value === "roma"
+          ? line.romaText
           : line.subText;
     return {
       text: line.text,
@@ -1142,8 +1168,11 @@ async function handleExportLyricQuote(indices: number[], textOnly: boolean) {
   }
 
   try {
-    const primaryHex = albumAccent.value?.darkHex ?? panelAccent.value.hex;
-    const secondaryHex = albumAccent.value?.darkSecondaryHex ?? "#a855f7";
+    const defaultPrimary = isLight.value ? "#ff5500" : "#34d399";
+    const defaultSecondary = isLight.value ? "#f59e0b" : "#38bdf8";
+    const primaryHex = albumAccent.value?.darkHex ?? defaultPrimary;
+    const secondaryHex = albumAccent.value?.darkSecondaryHex ?? defaultSecondary;
+    const lightPrimaryHex = albumAccent.value?.lightHex ?? "#ff5500";
     const res = await exportLyricQuoteCard({
       lines: picked,
       title: mediaInfo.value.title || "正在播放",
@@ -1154,6 +1183,7 @@ async function handleExportLyricQuote(indices: number[], textOnly: boolean) {
       coverDataUrl: mediaInfo.value.coverDataUrl,
       primaryHex,
       secondaryHex,
+      lightPrimaryHex,
       theme: theme.value,
       style: lyricQuoteStyle.value,
       combo: combo.value,
@@ -1369,15 +1399,39 @@ function selectJazzMode() {
   }
 }
 
-function selectSoundMode(mode: SoundMode) {
+async function selectSoundMode(mode: SoundMode) {
   if (mode === "pack" && !customPack.value) return;
   soundMode.value = mode;
-  if (mode !== "mute") lastActiveSound.value = mode;
-  if (volume.value < 0.01) volume.value = 0.45;
+  flashSoundToast(
+    mode === "pack" && customPack.value
+      ? `真实采样 · ${customPack.value.name}`
+      : smartAntiClash.value && mode === "synth" && (mediaInfo.value.isPlaying || spectrumActive.value)
+        ? "爵士(放歌自动避让)"
+        : SOUND_META[mode].full
+  );
+  if (mode !== "mute") {
+    lastActiveSound.value = mode;
+    if (volume.value < 0.01) volume.value = 0.45;
+  }
   persistPrefs();
   if (mode !== "mute") {
-    audioEngine.play("char", mode, volume.value, Math.max(1, combo.value));
-    window.setTimeout(() => audioEngine.playRelease("char", mode, volume.value, 0), 65);
+    const playMode: SoundMode =
+      smartAntiClash.value && mode === "synth" && (mediaInfo.value.isPlaying || spectrumActive.value)
+        ? "topre"
+        : mode;
+    if (isBuiltinSamplePreset(playMode)) {
+      await audioEngine.preloadBuiltinPreset(playMode);
+    }
+    const previewKind: KeyKind = playMode === "zen" || playMode === "synth" ? "enter" : "char";
+    audioEngine.play(previewKind, playMode, volume.value, Math.max(1, combo.value), 0);
+    if (keyUpSound.value && playMode !== "synth") {
+      window.setTimeout(() => {
+        audioEngine.playRelease(previewKind, playMode, volume.value, 0);
+      }, 72);
+    }
+    if (playMode === "synth") {
+      currentChord.value = audioEngine.getCurrentChordName();
+    }
   }
 }
 
@@ -1658,6 +1712,9 @@ async function handleCloseButton(ev: MouseEvent) {
 
 function onLocalKeydown(ev: KeyboardEvent) {
   if (ev.key === "Escape" && showStats.value) {
+    if (statsPanelRef.value?.handleEscape()) {
+      return;
+    }
     void toggleStatsDrawer();
   } else if (ev.ctrlKey && ev.key.toLowerCase() === "q") {
     ev.preventDefault();
@@ -1949,7 +2006,7 @@ onBeforeUnmount(() => {
   window.removeEventListener("resize", onWindowResize);
   window.removeEventListener("beforeunload", flushPersistToday);
   if (rafId !== 0) cancelAnimationFrame(rafId);
-  audioEngine.stopAmbienceNodes();
+  audioEngine.dispose();
   if (lyricsAbort) lyricsAbort.abort();
   if (flowTimerId !== null) window.clearInterval(flowTimerId);
   if (lyricTickerId !== null) window.clearInterval(lyricTickerId);
@@ -2043,7 +2100,7 @@ function vuCellClass(index: number): string {
         v-if="compactMode"
         data-tauri-drag-region
         class="group/mini relative z-10 flex h-full w-full items-center gap-2.5 px-3"
-        title="双击或 Ctrl+Alt+P 展开标准仪表 · 悬停可切歌/开抽屉 · 滚轮调敲键音量"
+        :title="`双击${hotkeyPrefixLabel ? `或 ${hotkeyPrefixLabel}+P ` : ''}展开标准仪表 · 悬停可切歌/开抽屉 · 滚轮调敲键音量`"
         @dblclick.stop="toggleCompactMode"
         @wheel.prevent="onWheelVolume"
       >
@@ -2122,9 +2179,10 @@ function vuCellClass(index: number): string {
           </div>
 
           <div
-            v-else-if="mediaInfo.isPlaying && nowPlayingLine"
+            v-else-if="nowPlayingLine && (mediaInfo.isPlaying || combo === 0)"
             data-tauri-drag-region
-            class="flex flex-col justify-center"
+            class="flex flex-col justify-center transition-opacity duration-200"
+            :class="mediaInfo.isPlaying ? 'opacity-100' : 'opacity-65'"
           >
             <span
               data-tauri-drag-region
@@ -2311,7 +2369,7 @@ function vuCellClass(index: number): string {
         <div
           data-tauri-drag-region
           class="relative z-10 flex h-[86px] shrink-0 items-stretch gap-2.5 px-3.5 pt-2.5 pb-3"
-          title="双击或 Ctrl+Alt+P 折叠为灵动音乐胶囊 · 滚轮调敲键音量 · 右键打开菜单"
+          :title="`双击${hotkeyPrefixLabel ? `或 ${hotkeyPrefixLabel}+P ` : ''}折叠为灵动音乐胶囊 · 滚轮调敲键音量 · 右键打开菜单`"
           @dblclick.stop="toggleCompactMode"
           @wheel.prevent="onWheelVolume"
         >
@@ -2632,17 +2690,19 @@ function vuCellClass(index: number): string {
                 >
                   就绪
                 </span>
-                <span
-                  v-if="codeOnly"
-                  class="font-tech rounded px-1 py-[1px] text-[8.5px] font-semibold"
-                  :class="
-                    isLight
-                      ? 'bg-emerald-500/12 text-emerald-700'
-                      : 'bg-emerald-500/15 text-emerald-300'
-                  "
-                >
-                  IDE
-                </span>
+              </span>
+
+              <span
+                v-if="codeOnly"
+                class="font-tech shrink-0 rounded px-1 py-[1px] text-[8.5px] leading-none font-semibold"
+                :class="
+                  isLight
+                    ? 'bg-emerald-500/12 text-emerald-700'
+                    : 'bg-emerald-500/15 text-emerald-300'
+                "
+                title="仅在编程 IDE / 终端内响应敲键计数与音效"
+              >
+                IDE
               </span>
 
               <button
@@ -2698,7 +2758,7 @@ function vuCellClass(index: number): string {
                       ? 'border-[#ff5500]/30 bg-[#ff5500] text-white shadow-xs hover:bg-[#f04f00]'
                       : 'border-emerald-400/25 bg-emerald-500/16 text-emerald-300 hover:bg-emerald-500/24'
               "
-              :title="`当前敲键音色：${SOUND_META[soundMode].full}（点击切换 / 滚轮调敲键音量 ${Math.round(volume * 100)}%）`"
+              :title="`当前敲键音色：${soundFullLabel}（点击切换 / 滚轮调敲键音量 ${Math.round(volume * 100)}%）`"
               @click.stop="cycleSoundMode"
             >
               <VolumeX v-if="soundMode === 'mute'" class="h-3.5 w-3.5 shrink-0 opacity-75" />
@@ -2748,8 +2808,8 @@ function vuCellClass(index: number): string {
                 "
                 :title="
                   clickThrough
-                    ? '穿透已锁定：长按 Alt 临时操作，点击或按 Ctrl+Alt+L 解锁'
-                    : '锁定鼠标穿透（锁定后长按 Alt 临时操控）'
+                    ? `穿透已锁定：长按 Alt 临时操作，点击${hotkeyPrefixLabel ? `或按 ${hotkeyPrefixLabel}+L ` : ''}解锁`
+                    : `锁定鼠标穿透（锁定后长按 Alt 临时操控${hotkeyPrefixLabel ? ` · ${hotkeyPrefixLabel}+L` : ''}）`
                 "
                 @click.stop="toggleClickThrough"
               >
@@ -2793,13 +2853,14 @@ function vuCellClass(index: number): string {
         <!-- 一体化 4-Tab 音乐与数据抽屉 -->
         <StatsPanel
           v-if="showStats"
+          ref="statsPanelRef"
           :today="todayRecord"
           :week="weekStats"
           :theme="theme"
           :theme-pref="themePref"
           :click-through-dim="clickThroughDim"
           :hotkey-mode="hotkeyMode"
-          :lyric-sub-mode="lyricSubMode"
+          :lyric-sub-mode="effectiveLyricSubMode"
           :lyric-quote-style="lyricQuoteStyle"
           :has-translation="activeLyricHasTranslation"
           :has-romaji="activeLyricHasRomaji"

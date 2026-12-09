@@ -201,8 +201,57 @@ struct AppState {
     pending_y: Arc<AtomicI32>,
     has_pending_move: Arc<AtomicBool>,
     drawer_open: Arc<AtomicBool>,
+    drawer_anchor_bottom: Arc<AtomicBool>,
+    drawer_anchor_right: Arc<AtomicBool>,
     hotkey_mode: Arc<AtomicU8>,
     tray_menus: Mutex<Option<TrayMenuHandles>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RectI32 {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+fn compute_resized_window_position(
+    old_pos: (i32, i32),
+    old_size: (i32, i32),
+    new_size: (i32, i32),
+    work_area: RectI32,
+    anchor_right: bool,
+    anchor_bottom: bool,
+) -> (i32, i32) {
+    let mut nx = if anchor_right {
+        old_pos.0 + old_size.0 - new_size.0
+    } else {
+        old_pos.0
+    };
+    let mut ny = if anchor_bottom {
+        old_pos.1 + old_size.1 - new_size.1
+    } else {
+        old_pos.1
+    };
+
+    let max_x = work_area.x + work_area.w - new_size.0;
+    let max_y = work_area.y + work_area.h - new_size.1;
+    nx = nx.clamp(work_area.x, max_x.max(work_area.x));
+    ny = ny.clamp(work_area.y, max_y.max(work_area.y));
+    (nx, ny)
+}
+
+fn recompute_pulse_allowed(st: &AppState) {
+    let fs_busy = st.fullscreen_paused.load(Ordering::Relaxed);
+    let fg_cat = st.foreground_cat.load(Ordering::Relaxed);
+    let allowed = if fs_busy {
+        false
+    } else if st.code_only.load(Ordering::Relaxed) {
+        fg_cat == CAT_IDE || fg_cat == CAT_TERMINAL
+    } else {
+        true
+    };
+    st.pulse_allowed.store(allowed, Ordering::Relaxed);
 }
 
 fn hotkey_mode_name(mode: u8) -> &'static str {
@@ -953,8 +1002,13 @@ fn spawn_context_and_snap_watcher(app: AppHandle) {
                                 if let (Ok(size), Some(monitor)) = (win.outer_size(), monitor) {
                                     let area = monitor.work_area();
                                     let scale = monitor.scale_factor();
+                                    let area_mid_x = area.position.x + area.size.width as i32 / 2;
                                     let area_mid_y = area.position.y + area.size.height as i32 / 2;
-                                    if sy + size.height as i32 / 2 > area_mid_y {
+                                    let anchor_right = sx + size.width as i32 / 2 > area_mid_x;
+                                    let anchor_bottom = sy + size.height as i32 / 2 > area_mid_y;
+                                    st.drawer_anchor_right.store(anchor_right, Ordering::Relaxed);
+                                    st.drawer_anchor_bottom.store(anchor_bottom, Ordering::Relaxed);
+                                    if anchor_bottom {
                                         let collapsed_h = (STD_H * scale).round() as i32;
                                         saved_y = (sy + ((PANEL_H - STD_H) * scale).round() as i32)
                                             .clamp(
@@ -1010,15 +1064,7 @@ fn spawn_context_and_snap_watcher(app: AppHandle) {
                             .map(|n| classify_process_name(&n))
                             .unwrap_or(CAT_OTHER);
                         st.foreground_cat.store(fg_cat, Ordering::Relaxed);
-
-                        let allowed = if fs_busy {
-                            false
-                        } else if st.code_only.load(Ordering::Relaxed) {
-                            fg_cat == CAT_IDE || fg_cat == CAT_TERMINAL
-                        } else {
-                            true
-                        };
-                        st.pulse_allowed.store(allowed, Ordering::Relaxed);
+                        recompute_pulse_allowed(&st);
                     }
                 }
             }
@@ -1131,10 +1177,15 @@ fn is_point_inside_any_monitor(app: &AppHandle, x: i32, y: i32) -> bool {
     };
     monitors.iter().any(|m| {
         let a = m.work_area();
-        x >= a.position.x - 40
-            && x <= a.position.x + (a.size.width as i32) - 80
-            && y >= a.position.y - 20
-            && y <= a.position.y + (a.size.height as i32) - 40
+        let scale = m.scale_factor().max(1.0);
+        let pad_left = (40.0 * scale).round() as i32;
+        let pad_right = (80.0 * scale).round() as i32;
+        let pad_top = (20.0 * scale).round() as i32;
+        let pad_bottom = (40.0 * scale).round() as i32;
+        x >= a.position.x - pad_left
+            && x <= a.position.x + (a.size.width as i32) - pad_right
+            && y >= a.position.y - pad_top
+            && y <= a.position.y + (a.size.height as i32) - pad_bottom
     })
 }
 
@@ -1241,6 +1292,7 @@ fn set_click_through(app: AppHandle, enabled: bool) -> Result<(), String> {
 fn set_code_only(app: AppHandle, enabled: bool) -> Result<(), String> {
     let st = app.state::<AppState>();
     st.code_only.store(enabled, Ordering::SeqCst);
+    recompute_pulse_allowed(&st);
     save_layout(None, None, enabled, None);
     emit_interaction_status(&app);
     Ok(())
@@ -1508,7 +1560,7 @@ fn set_hud_layout(
         .or_else(|| win.primary_monitor().ok().flatten());
 
     let st = app.state::<AppState>();
-    st.drawer_open.store(show_stats, Ordering::SeqCst);
+    let was_drawer_open = st.drawer_open.swap(show_stats, Ordering::SeqCst);
     st.snapping.store(true, Ordering::SeqCst);
     // 按 WebView2 真实 devicePixelRatio 计算物理尺寸，彻底解决 Windows 异构多屏 DPI / 文本缩放导致的底边裁切
     if let Some(scale) = dpr.filter(|s| s.is_finite() && *s >= 0.75 && *s <= 4.0) {
@@ -1524,25 +1576,40 @@ fn set_hud_layout(
     if let (Some(pos), Some(o_sz), Some(m), Ok(n_sz)) = (old_pos, old_size, monitor, win.outer_size())
     {
         let area = m.work_area();
-        let mut nx = pos.x;
-        let mut ny = pos.y;
-
         let center_x = pos.x + (o_sz.width as i32) / 2;
         let center_y = pos.y + (o_sz.height as i32) / 2;
         let area_mid_x = area.position.x + (area.size.width as i32) / 2;
         let area_mid_y = area.position.y + (area.size.height as i32) / 2;
 
-        if center_x > area_mid_x {
-            nx = pos.x + (o_sz.width as i32) - (n_sz.width as i32);
-        }
-        if center_y > area_mid_y {
-            ny = pos.y + (o_sz.height as i32) - (n_sz.height as i32);
-        }
+        // 展开抽屉时锁定锚定边方向，收起时严格按同一锚定边复位，彻底消除小屏/高 DPI 下反复开关抽屉导致窗口上漂
+        let (anchor_right, anchor_bottom) = if !was_drawer_open && show_stats {
+            let right = center_x > area_mid_x;
+            let bottom = center_y > area_mid_y;
+            st.drawer_anchor_right.store(right, Ordering::Relaxed);
+            st.drawer_anchor_bottom.store(bottom, Ordering::Relaxed);
+            (right, bottom)
+        } else if was_drawer_open && !show_stats {
+            (
+                st.drawer_anchor_right.load(Ordering::Relaxed),
+                st.drawer_anchor_bottom.load(Ordering::Relaxed),
+            )
+        } else {
+            (center_x > area_mid_x, center_y > area_mid_y)
+        };
 
-        let max_x = area.position.x + (area.size.width as i32) - (n_sz.width as i32);
-        let max_y = area.position.y + (area.size.height as i32) - (n_sz.height as i32);
-        nx = nx.clamp(area.position.x, max_x.max(area.position.x));
-        ny = ny.clamp(area.position.y, max_y.max(area.position.y));
+        let (nx, ny) = compute_resized_window_position(
+            (pos.x, pos.y),
+            (o_sz.width as i32, o_sz.height as i32),
+            (n_sz.width as i32, n_sz.height as i32),
+            RectI32 {
+                x: area.position.x,
+                y: area.position.y,
+                w: area.size.width as i32,
+                h: area.size.height as i32,
+            },
+            anchor_right,
+            anchor_bottom,
+        );
 
         let _ = win.set_position(PhysicalPosition::new(nx, ny));
         save_layout(
@@ -1585,6 +1652,8 @@ pub fn run() {
         pending_y: Arc::new(AtomicI32::new(0)),
         has_pending_move: Arc::new(AtomicBool::new(false)),
         drawer_open: Arc::new(AtomicBool::new(false)),
+        drawer_anchor_bottom: Arc::new(AtomicBool::new(true)),
+        drawer_anchor_right: Arc::new(AtomicBool::new(true)),
         hotkey_mode: Arc::new(AtomicU8::new(initial_hotkey_mode)),
         tray_menus: Mutex::new(None),
     };
@@ -1754,6 +1823,7 @@ pub fn run() {
                         let st = app.state::<AppState>();
                         let next = !st.code_only.load(Ordering::SeqCst);
                         st.code_only.store(next, Ordering::SeqCst);
+                        recompute_pulse_allowed(&st);
                         save_layout(None, None, next, None);
                         emit_interaction_status(app);
                         emit_action_toast(
@@ -1844,4 +1914,65 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running KeyCombo");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_resized_window_position, RectI32};
+
+    #[test]
+    fn drawer_expand_and_collapse_preserves_origin_without_upward_drift() {
+        // 模拟高 DPI 笔记本屏幕：工作区高度 1000，标准挂件在 60% 处（底锚点），展开后 600px 高度中心落到中线以上
+        let work_area = RectI32 {
+            x: 0,
+            y: 0,
+            w: 1600,
+            h: 1000,
+        };
+        let std_size = (582, 147);
+        let drawer_size = (582, 576);
+        let origin = (980, 560); // center_y = 633 > 500 -> anchor_bottom = true
+
+        let expanded = compute_resized_window_position(
+            origin,
+            std_size,
+            drawer_size,
+            work_area,
+            true,
+            true,
+        );
+        // 展开后 y = 560 + 147 - 576 = 131，此时 center_y = 419 < 500
+        assert_eq!(expanded, (980, 131));
+
+        // 收起时沿用同一 anchor_bottom = true，必须精准回到 origin 而非上漂到 y=131
+        let collapsed = compute_resized_window_position(
+            expanded,
+            drawer_size,
+            std_size,
+            work_area,
+            true,
+            true,
+        );
+        assert_eq!(collapsed, origin);
+    }
+
+    #[test]
+    fn drawer_resize_clamps_within_work_area() {
+        let work_area = RectI32 {
+            x: 100,
+            y: 50,
+            w: 800,
+            h: 600,
+        };
+        let pos = compute_resized_window_position(
+            (120, 80),
+            (388, 98),
+            (388, 384),
+            work_area,
+            false,
+            true,
+        );
+        // 80 + 98 - 384 = -206 -> 应安全钳制在工作区顶部 y = 50
+        assert_eq!(pos, (120, 50));
+    }
 }

@@ -27,6 +27,18 @@ function roundRect(
   ctx.closePath();
 }
 
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace(/^#/, "");
+  if (clean.length !== 6) return `rgba(255, 85, 0, ${alpha})`;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+    return `rgba(255, 85, 0, ${alpha})`;
+  }
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
 function loadImageSafe(src: string): Promise<HTMLImageElement | null> {
   return new Promise((resolve) => {
     const img = new Image();
@@ -107,13 +119,13 @@ export async function exportDailyShareCard(
   ctx.save();
   ctx.clip();
   const auraTop = ctx.createRadialGradient(130, 62, 10, 130, 62, 340);
-  auraTop.addColorStop(0, `${accentHex}2a`);
+  auraTop.addColorStop(0, hexToRgba(accentHex, 0.16));
   auraTop.addColorStop(1, "rgba(11,12,16,0)");
   ctx.fillStyle = auraTop;
   ctx.fillRect(18, 18, W - 36, H - 36);
 
   const auraBottom = ctx.createRadialGradient(W - 110, H - 60, 10, W - 110, H - 60, 280);
-  auraBottom.addColorStop(0, `${accentHex}16`);
+  auraBottom.addColorStop(0, hexToRgba(accentHex, 0.09));
   auraBottom.addColorStop(1, "rgba(11,12,16,0)");
   ctx.fillStyle = auraBottom;
   ctx.fillRect(18, 18, W - 36, H - 36);
@@ -219,7 +231,7 @@ export async function exportDailyShareCard(
     roundRect(ctx, cx, 76, cardW, 84, 10);
     ctx.fillStyle = "rgba(255,255,255,0.038)";
     ctx.fill();
-    ctx.strokeStyle = m.accent ? `${accentHex}44` : "rgba(255,255,255,0.075)";
+    ctx.strokeStyle = m.accent ? hexToRgba(accentHex, 0.28) : "rgba(255,255,255,0.075)";
     ctx.stroke();
 
     ctx.fillStyle = "#a1a1aa";
@@ -382,7 +394,17 @@ export async function exportDailyShareCard(
         ctx.save();
         roundRect(ctx, tBoxX + 12, tBoxY + 12, 44, 44, 7);
         ctx.clip();
-        ctx.drawImage(img, tBoxX + 12, tBoxY + 12, 44, 44);
+        // 居中裁切正方形，防止 16:9 缩略图拉伸变形
+        const side = Math.min(img.width, img.height);
+        const sx = (img.width - side) / 2;
+        const sy = (img.height - side) / 2;
+        ctx.drawImage(img, sx, sy, side, side, tBoxX + 12, tBoxY + 12, 44, 44);
+        ctx.restore();
+        ctx.save();
+        roundRect(ctx, tBoxX + 12, tBoxY + 12, 44, 44, 7);
+        ctx.strokeStyle = "rgba(255,255,255,0.16)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
         ctx.restore();
         drewCover = true;
       }

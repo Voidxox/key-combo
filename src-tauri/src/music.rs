@@ -1063,6 +1063,7 @@ fn run_smtc_event_loop(
                             .SourceAppUserModelId()
                             .map(|s| s.to_string_lossy().to_lowercase())
                             .unwrap_or_default();
+                        let cand_score = score_session(&candidate);
                         let same = bound_session.as_ref().map(|b| {
                             if b.session == candidate {
                                 true
@@ -1070,6 +1071,7 @@ fn run_smtc_event_loop(
                                 !cand_app_id.is_empty()
                                     && b.app_id_lower == cand_app_id
                                     && b.session.GetPlaybackInfo().is_ok()
+                                    && score_session(&b.session) >= cand_score
                             }
                         }).unwrap_or(false);
                         if !same {

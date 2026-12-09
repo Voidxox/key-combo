@@ -24,6 +24,7 @@ export interface LyricQuoteOptions {
   coverDataUrl?: string | null;
   primaryHex: string;
   secondaryHex: string;
+  lightPrimaryHex?: string;
   theme: "obsidian" | "field";
   style: LyricQuoteStyle;
   combo?: number;
@@ -819,7 +820,7 @@ export async function exportLyricQuoteCard(
 
     const mood = buildFlowMoodBadge(options.combo, options.bestCombo, options.flowSeconds);
     ctx.textAlign = "right";
-    ctx.fillStyle = isField ? "#e11d48" : primary;
+    ctx.fillStyle = isField ? (options.lightPrimaryHex || "#ff5500") : primary;
     ctx.font = `700 11px ${FONT_ZH}`;
     ctx.fillText(mood, W - 24, footBaseline);
     ctx.textAlign = "left";

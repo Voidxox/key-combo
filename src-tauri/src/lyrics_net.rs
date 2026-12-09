@@ -84,7 +84,10 @@ fn percent_encode_utf8(input: &str) -> String {
 #[cfg(windows)]
 fn winhttp_get_netease_json(path_and_query: &str) -> Option<String> {
     unsafe {
-        let ua = to_wide_null("Mozilla/5.0 (Windows NT 10.0; Win64; x64) KeyCombo/3.1");
+        let ua = to_wide_null(concat!(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) KeyCombo/",
+            env!("CARGO_PKG_VERSION")
+        ));
         let session = WinHttpHandle::new(WinHttpOpen(
             PCWSTR(ua.as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
