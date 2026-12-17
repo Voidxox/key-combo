@@ -61,6 +61,14 @@ pub struct MediaInfoPayload {
     pub cover_unchanged: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSessionSummary {
+    pub app_id: String,
+    pub label: String,
+    pub is_playing: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioSpectrumPayload {
@@ -91,12 +99,18 @@ pub struct MusicState {
     pub media_playing: Arc<AtomicBool>,
     /// 窗口可见且未被全屏游戏暂停时为 true；隐藏到托盘或全屏时为 false，自动休眠 WASAPI Loopback
     pub hud_visible: Arc<AtomicBool>,
+    /// 当前视图是否需要音频频谱（空气浮层态等无频谱视图设为 false，自动停止 WASAPI 33Hz 捕获与推流）
+    pub spectrum_needed: Arc<AtomicBool>,
     /// 本进程是否正播放细雨/黑胶等专注底噪，避免 WASAPI 环回自激误亮外部频谱
     pub self_ambience_active: Arc<AtomicBool>,
     /// 本进程是否开启敲键音效（非静音）
     pub key_sound_active: Arc<AtomicBool>,
     /// 最近一次本进程敲键发声的 Unix 毫秒时间戳
     pub last_key_audio_ms: Arc<AtomicU64>,
+    /// 用户手动锁定的首选播放器 SMTC AppId（为空表示自动按权重选择）
+    pub preferred_app_id: Mutex<Option<String>>,
+    /// 当前系统所有活跃 SMTC 会话列表（供前端点击来源徽标切换）
+    pub available_sessions: Mutex<Vec<MediaSessionSummary>>,
     smtc_tx: Mutex<Option<Sender<SmtcSignal>>>,
 }
 
@@ -106,15 +120,38 @@ impl Default for MusicState {
             current_media: Mutex::new(MediaInfoPayload::default()),
             media_playing: Arc::new(AtomicBool::new(false)),
             hud_visible: Arc::new(AtomicBool::new(true)),
+            spectrum_needed: Arc::new(AtomicBool::new(true)),
             self_ambience_active: Arc::new(AtomicBool::new(false)),
             key_sound_active: Arc::new(AtomicBool::new(true)),
             last_key_audio_ms: Arc::new(AtomicU64::new(0)),
+            preferred_app_id: Mutex::new(None),
+            available_sessions: Mutex::new(Vec::new()),
             smtc_tx: Mutex::new(None),
         }
     }
 }
 
 impl MusicState {
+    pub fn list_sessions(&self) -> Vec<MediaSessionSummary> {
+        self.available_sessions
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_preferred_session(&self, app_id: Option<String>) {
+        let normalized = app_id
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut guard) = self.preferred_app_id.lock() {
+            *guard = normalized;
+        }
+        if let Ok(guard) = self.smtc_tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(SmtcSignal::SessionsChanged);
+            }
+        }
+    }
     pub fn send_control(&self, action: &'static str) -> bool {
         let tx = {
             let Ok(guard) = self.smtc_tx.lock() else {
@@ -299,7 +336,10 @@ fn parse_artist_and_album(raw_artist: &str, raw_album: &str) -> (String, String)
 }
 
 #[cfg(windows)]
-fn score_session(session: &GlobalSystemMediaTransportControlsSession) -> i32 {
+fn score_session(
+    session: &GlobalSystemMediaTransportControlsSession,
+    preferred_app_id: Option<&str>,
+) -> i32 {
     let app_id = session
         .SourceAppUserModelId()
         .map(|s| s.to_string_lossy().to_lowercase())
@@ -310,6 +350,11 @@ fn score_session(session: &GlobalSystemMediaTransportControlsSession) -> i32 {
         .and_then(|i| i.PlaybackStatus().ok());
 
     let mut score = 0;
+    if let Some(pref) = preferred_app_id {
+        if !pref.is_empty() && app_id == pref {
+            score += 500;
+        }
+    }
     if status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
         score += 100;
     } else if status == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused) {
@@ -340,24 +385,60 @@ fn score_session(session: &GlobalSystemMediaTransportControlsSession) -> i32 {
 }
 
 #[cfg(windows)]
+fn session_display_label(app_id_lower: &str) -> String {
+    let friendly = friendly_source_name(app_id_lower);
+    if !friendly.is_empty() {
+        return friendly;
+    }
+    app_id_lower
+        .rsplit(['\\', '!', '.'])
+        .find(|seg| !seg.is_empty() && *seg != "exe" && *seg != "app")
+        .unwrap_or("媒体源")
+        .to_string()
+}
+
+#[cfg(windows)]
 fn pick_best_session_from_mgr(
     mgr: &GlobalSystemMediaTransportControlsSessionManager,
-) -> Result<Option<GlobalSystemMediaTransportControlsSession>, windows::core::Error> {
+    preferred_app_id: Option<&str>,
+) -> Result<(Option<GlobalSystemMediaTransportControlsSession>, Vec<MediaSessionSummary>), windows::core::Error>
+{
     let sessions = mgr.GetSessions()?;
     let count = sessions.Size().unwrap_or(0);
     let mut best: Option<(i32, GlobalSystemMediaTransportControlsSession)> = None;
+    let mut summaries: Vec<MediaSessionSummary> = Vec::new();
     for i in 0..count {
         if let Ok(s) = sessions.GetAt(i) {
-            let sc = score_session(&s);
+            let app_id = s
+                .SourceAppUserModelId()
+                .map(|id| id.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let is_playing = s
+                .GetPlaybackInfo()
+                .ok()
+                .and_then(|info| info.PlaybackStatus().ok())
+                == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+            if !app_id.is_empty() {
+                if let Some(existing) = summaries.iter_mut().find(|item| item.app_id == app_id) {
+                    existing.is_playing |= is_playing;
+                } else {
+                    summaries.push(MediaSessionSummary {
+                        label: session_display_label(&app_id),
+                        app_id,
+                        is_playing,
+                    });
+                }
+            }
+            let sc = score_session(&s, preferred_app_id);
             if best.as_ref().map(|(b, _)| sc > *b).unwrap_or(true) {
                 best = Some((sc, s));
             }
         }
     }
     if let Some((_, s)) = best {
-        return Ok(Some(s));
+        return Ok((Some(s), summaries));
     }
-    Ok(mgr.GetCurrentSession().ok())
+    Ok((mgr.GetCurrentSession().ok(), summaries))
 }
 
 #[cfg(windows)]
@@ -1053,17 +1134,25 @@ fn run_smtc_event_loop(
             sessions_dirty = true;
         }
 
-        // 2. 会话列表变化时重选最佳会话（保持绑定同一会话避免重复订阅）
+        // 2. 会话列表变化时重选最佳会话（支持用户手动锁定首选播放器，保持绑定同一会话避免重复订阅）
         if sessions_dirty {
             sessions_dirty = false;
             if let Some(ref mgr_wrap) = bound_mgr {
-                match pick_best_session_from_mgr(&mgr_wrap.mgr) {
-                    Ok(Some(candidate)) => {
+                let preferred = state
+                    .preferred_app_id
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                match pick_best_session_from_mgr(&mgr_wrap.mgr, preferred.as_deref()) {
+                    Ok((Some(candidate), summaries)) => {
+                        if let Ok(mut guard) = state.available_sessions.lock() {
+                            *guard = summaries;
+                        }
                         let cand_app_id = candidate
                             .SourceAppUserModelId()
                             .map(|s| s.to_string_lossy().to_lowercase())
                             .unwrap_or_default();
-                        let cand_score = score_session(&candidate);
+                        let cand_score = score_session(&candidate, preferred.as_deref());
                         let same = bound_session.as_ref().map(|b| {
                             if b.session == candidate {
                                 true
@@ -1071,7 +1160,7 @@ fn run_smtc_event_loop(
                                 !cand_app_id.is_empty()
                                     && b.app_id_lower == cand_app_id
                                     && b.session.GetPlaybackInfo().is_ok()
-                                    && score_session(&b.session) >= cand_score
+                                    && score_session(&b.session, preferred.as_deref()) >= cand_score
                             }
                         }).unwrap_or(false);
                         if !same {
@@ -1084,7 +1173,10 @@ fn run_smtc_event_loop(
                             state_dirty = true;
                         }
                     }
-                    Ok(None) => {
+                    Ok((None, summaries)) => {
+                        if let Ok(mut guard) = state.available_sessions.lock() {
+                            *guard = summaries;
+                        }
                         if bound_session.is_some() {
                             bound_session = None;
                             props_cache = CachedTrackProps::default();
@@ -1374,6 +1466,7 @@ fn run_wasapi_loopback_session(
 ) -> Result<bool, String> {
     let media_playing = &state.media_playing;
     let hud_visible = &state.hud_visible;
+    let spectrum_needed = &state.spectrum_needed;
     let self_ambience_active = &state.self_ambience_active;
     let last_key_audio_ms = &state.last_key_audio_ms;
 
@@ -1436,8 +1529,8 @@ fn run_wasapi_loopback_session(
         let mut device_check_tick: u32 = 0;
 
         loop {
-            // 窗口隐藏到托盘或全屏游戏时，彻底停止并释放 WASAPI 捕获会话，实现 0% 音频线程占用
-            if !hud_visible.load(Ordering::Relaxed) {
+            // 窗口隐藏、全屏游戏暂停或处于无需频谱的空气浮层态时，彻底停止并释放 WASAPI 捕获会话，实现 0% 音频线程占用
+            if !hud_visible.load(Ordering::Relaxed) || !spectrum_needed.load(Ordering::Relaxed) {
                 if was_streaming {
                     let _ = app.emit(
                         "audio-spectrum",
@@ -1619,7 +1712,9 @@ pub fn spawn_wasapi_spectrum(app: AppHandle, state: Arc<MusicState>) {
             .spawn(move || {
                 let _com = ComGuard::init_mta();
                 loop {
-                    if !state.hud_visible.load(Ordering::Relaxed) {
+                    if !state.hud_visible.load(Ordering::Relaxed)
+                        || !state.spectrum_needed.load(Ordering::Relaxed)
+                    {
                         std::thread::sleep(Duration::from_millis(250));
                         continue;
                     }

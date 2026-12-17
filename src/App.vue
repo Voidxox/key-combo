@@ -4,6 +4,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import {
   BarChart3,
+  Keyboard,
   Lock,
   Music2,
   Pause,
@@ -25,7 +26,20 @@ import {
 } from "./audio/synthEngine";
 import PulseScope, { type VizMode } from "./components/PulseScope.vue";
 import LyricStage from "./components/LyricStage.vue";
+import GhostOverlay from "./components/GhostOverlay.vue";
 import StatsPanel, { type MediaInfo } from "./components/StatsPanel.vue";
+import {
+  applyScenePreset,
+  COMBO_TOLERANCE_MS,
+  readSharedPrefs,
+  SCENE_PRESETS,
+  writeSharedPrefs,
+  type ClickThroughOpacity,
+  type ComboToleranceId,
+  type PrefsChangedPayload,
+  type RestRemindMins,
+  type ScenePresetId,
+} from "./utils/prefsBridge";
 import {
   copyLyricQuoteText,
   exportLyricQuoteCard,
@@ -54,11 +68,13 @@ import {
 } from "./utils/lyricsClient";
 import {
   buildPastSixDaysSummaries,
+  computePastLifetimeBase,
   createEmptyRecord,
   dateKeyForOffset,
   formatFlowDuration,
   formatShortCount,
   loadDailyRecord,
+  mergeLifetimeSummary,
   mergeWeekSummaries,
   recordKeystroke,
   recordTrackKeystroke,
@@ -67,6 +83,7 @@ import {
   type AppCategory,
   type DailyRecord,
   type DaySummary,
+  type LifetimeSummary,
 } from "./utils/statsStore";
 
 interface KeyPulsePayload {
@@ -87,6 +104,11 @@ interface InteractionStatusPayload {
   autostart: boolean;
   fullscreenPaused: boolean;
   hotkeyMode: "ctrl_alt" | "ctrl_shift_alt" | "off";
+  proximityDodge?: boolean;
+  meetingAutoMute?: boolean;
+  meetingAutoHide?: boolean;
+  micMuted?: boolean;
+  screenLocked?: boolean;
 }
 
 interface AudioSpectrumPayload {
@@ -94,19 +116,25 @@ interface AudioSpectrumPayload {
   active: boolean;
 }
 
+interface MediaSessionSummary {
+  appId: string;
+  label: string;
+  isPlaying: boolean;
+}
+
 type ChassisTheme = "obsidian" | "field";
 type ThemePref = "auto" | ChassisTheme;
 
 const STD_H = 98;
 const COMPACT_H = 52;
+const GHOST_H = 50;
 const PANEL_H = 384;
 
-const COMBO_WINDOW_MS = 2400;
 const KPM_WINDOW_MS = 10000;
+const WHEEL_HOVER_GUARD_MS = 250;
 const IDLE_DIM_MS = 15000;
 const FLOW_IDLE_BREAK_MS = 4 * 60 * 1000;
 const FLOW_WARMUP_SECS = 60;
-const REST_REMIND_SECS = 45 * 60;
 const FLOW_GOAL_OPTIONS = [30, 60, 90, 120] as const;
 const TAPE_MIN_OPTIONS = [15, 25, 45, 60] as const;
 
@@ -137,100 +165,22 @@ const LYRIC_STYLE_META: Record<LyricMotionStyle, { short: string; full: string }
   hardware: { short: "翻牌", full: "机械翻牌" },
 };
 
-function isSoundMode(val: string | null): val is SoundMode {
-  return val !== null && (SOUND_ORDER as string[]).includes(val);
-}
-
-function isVizMode(val: string | null): val is VizMode {
-  return val === "bars" || val === "mirror" || val === "wave";
-}
-
-function isLyricMotionStyle(val: string | null): val is LyricMotionStyle {
-  return val !== null && (LYRIC_STYLE_ORDER as string[]).includes(val);
-}
-
 function loadPreferences() {
   const todayKey = dateKeyForOffset(0).key;
   const rec = loadDailyRecord(todayKey);
-  let savedTheme: ThemePref = "auto";
-  let savedSound: SoundMode = "thock";
-  let savedVol = 0.45;
-  let savedAutoDim = true;
-  let savedGoal = 60;
+  const shared = readSharedPrefs();
   let savedGoalDone = 0;
-  let savedAmbVol = 0.35;
-  let savedAntiClash = true;
-  let savedShowLyrics = true;
-  let savedLyricStyle: LyricMotionStyle = "karaoke";
-  let savedDynamicColor = true;
-  let savedVizMode: VizMode = "bars";
-  let savedTapeMins = 25;
-  let savedCompact = false;
-  let savedKeyUp = true;
-  let savedSpatial = true;
-  let savedClickThroughDim = false;
-  let savedLyricSubMode: LyricSubMode = "trans";
-  let savedLyricQuoteStyle: LyricQuoteStyle = "replay";
-
   try {
-    const t = localStorage.getItem("keycombo:theme");
-    if (t === "auto" || t === "obsidian" || t === "field") savedTheme = t;
-    const s = localStorage.getItem("keycombo:sound");
-    if (s === "tap") savedSound = "panda";
-    else if (isSoundMode(s)) savedSound = s;
-    const v = Number(localStorage.getItem("keycombo:volume"));
-    if (Number.isFinite(v) && v >= 0 && v <= 1) savedVol = v;
-    const dim = localStorage.getItem("keycombo:autoDim");
-    if (dim === "0") savedAutoDim = false;
-    const g = Number(localStorage.getItem("keycombo:flowGoalMins"));
-    if ((FLOW_GOAL_OPTIONS as readonly number[]).includes(g)) savedGoal = g;
     const gd = Number(localStorage.getItem(`keycombo:goalDone:${todayKey}`));
     if (Number.isFinite(gd) && gd > 0) savedGoalDone = gd;
-    const av = Number(localStorage.getItem("keycombo:ambienceVol"));
-    if (Number.isFinite(av) && av >= 0.05 && av <= 1) savedAmbVol = av;
-    if (localStorage.getItem("keycombo:antiClash") === "0") savedAntiClash = false;
-    if (localStorage.getItem("keycombo:showLyrics") === "0") savedShowLyrics = false;
-    const ls = localStorage.getItem("keycombo:lyricStyle");
-    if (isLyricMotionStyle(ls)) savedLyricStyle = ls;
-    if (localStorage.getItem("keycombo:dynamicColor") === "0") savedDynamicColor = false;
-    const vm = localStorage.getItem("keycombo:vizMode");
-    if (isVizMode(vm)) savedVizMode = vm;
-    const tm = Number(localStorage.getItem("keycombo:tapeMins"));
-    if ((TAPE_MIN_OPTIONS as readonly number[]).includes(tm)) savedTapeMins = tm;
-    if (localStorage.getItem("keycombo:compact") === "1") savedCompact = true;
-    if (localStorage.getItem("keycombo:keyUpSound") === "0") savedKeyUp = false;
-    if (localStorage.getItem("keycombo:spatialSound") === "0") savedSpatial = false;
-    savedClickThroughDim = localStorage.getItem("keycombo:clickThroughDim") === "1";
-    const subMode = localStorage.getItem("keycombo:lyricSubMode");
-    if (subMode === "trans" || subMode === "roma" || subMode === "off") savedLyricSubMode = subMode;
-    const qs = localStorage.getItem("keycombo:lyricQuoteStyle");
-    if (qs === "replay" || qs === "vinyl" || qs === "ticket") savedLyricQuoteStyle = qs;
   } catch {
     // ignore
   }
-
   return {
     todayKey,
     rec,
-    theme: savedTheme,
-    sound: savedSound,
-    vol: savedVol,
-    autoDim: savedAutoDim,
-    flowGoalMins: savedGoal,
     goalDoneMins: savedGoalDone,
-    ambienceVol: savedAmbVol,
-    antiClash: savedAntiClash,
-    showLyrics: savedShowLyrics,
-    lyricStyle: savedLyricStyle,
-    dynamicColor: savedDynamicColor,
-    vizMode: savedVizMode,
-    tapeMins: savedTapeMins,
-    compact: savedCompact,
-    keyUpSound: savedKeyUp,
-    spatialSound: savedSpatial,
-    clickThroughDim: savedClickThroughDim,
-    lyricSubMode: savedLyricSubMode,
-    lyricQuoteStyle: savedLyricQuoteStyle,
+    ...shared,
   };
 }
 
@@ -244,11 +194,29 @@ const lyricSyncVersion = ref(0);
 const lyricSubMode = ref<LyricSubMode>(initial.lyricSubMode);
 const lyricQuoteStyle = ref<LyricQuoteStyle>(initial.lyricQuoteStyle);
 const clickThroughDim = ref(initial.clickThroughDim);
+const clickThroughOpacity = ref<ClickThroughOpacity>(initial.clickThroughOpacity);
+const proximityDodge = ref(true);
+const cursorNearWidget = ref(false);
+const ghostMode = ref(initial.ghostMode);
+const comboTolerance = ref<ComboToleranceId>(initial.comboTolerance);
+const restRemindMins = ref<RestRemindMins>(initial.restRemindMins);
+const allowBrowserLyrics = ref(initial.allowBrowserLyrics);
+const fatigueGuard = ref(initial.fatigueGuard);
+const breathingAmbience = ref(initial.breathingAmbience);
+const comboWindowMs = computed(() => COMBO_TOLERANCE_MS[comboTolerance.value]);
 const hotkeyMode = ref<InteractionStatusPayload["hotkeyMode"]>("ctrl_alt");
 const todayRecord = ref<DailyRecord>(initial.rec);
 let pastSixDays: DaySummary[] = buildPastSixDaysSummaries();
+let pastLifetimeBase: LifetimeSummary = computePastLifetimeBase(initial.todayKey);
 const weekStats = ref<DaySummary[]>(mergeWeekSummaries(pastSixDays, initial.rec));
+const lifetimeSummary = ref<LifetimeSummary>(mergeLifetimeSummary(pastLifetimeBase, initial.rec));
 let currentDayKey = initial.todayKey;
+function computeNextMidnightWallMs(): number {
+  const next = new Date();
+  next.setHours(24, 0, 0, 0);
+  return next.getTime();
+}
+let nextMidnightWallMs = computeNextMidnightWallMs();
 let celebratedGoalMins = initial.goalDoneMins;
 
 const combo = ref(0);
@@ -316,10 +284,16 @@ const focusTapeMins = ref<number>(initial.tapeMins);
 const focusTapeRunning = ref(false);
 const focusTapePaused = ref(false);
 const focusTapeRemaining = ref<number>(initial.tapeMins * 60);
+const focusTapeBreakOffer = ref(false);
+const focusBreakRunning = ref(false);
+const focusBreakRemaining = ref(5 * 60);
 const chassisRef = ref<HTMLElement | null>(null);
 
 let smoothBeatEnergy = 0;
 let smoothVocalEnergy = 0;
+let lastWrittenBeat = -1;
+let lastWrittenVocal = -1;
+const lastWrittenEq = [-1, -1, -1, -1, -1];
 let lyricMilestoneTimer: number | null = null;
 
 let lastReportedMediaKey = "";
@@ -338,28 +312,119 @@ const clickThrough = ref(false);
 const altOverride = ref(false);
 const codeOnly = ref(false);
 const autostart = ref(false);
+const micMuted = ref(false);
+const screenLocked = ref(false);
+let ambienceBeforeQuiet: AmbienceMode | null = null;
+let tapeAutoPausedByLock = false;
 const autoDim = ref(initial.autoDim);
 const flowGoalMins = ref(initial.flowGoalMins);
 const compactMode = ref(initial.compact);
 const showStats = ref(false);
 const isHovered = ref(false);
+const isHudDragging = ref(false);
 const isIdleDimmed = ref(false);
 const volumeHudVisible = ref(false);
 const snapPulse = ref(false);
+
+// 全区域 0 死区 + 3px 阈值原生拖拽控制器（替代 Tauri 原生逐节点 data-tauri-drag-region，彻底消灭双击冲突与死区）
+let pendingDragPointerId: number | null = null;
+let pendingDragStartX = 0;
+let pendingDragStartY = 0;
+let dragInvokeInFlight = false;
+
+function canStartHudDrag(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return true;
+  if (target.closest("button, a, input, textarea, select, [role='button'], [role='slider']")) {
+    return false;
+  }
+  const noDrag = target.closest("[data-no-drag]");
+  if (noDrag) {
+    const dragAllow = target.closest("[data-drag-allow]");
+    return Boolean(dragAllow && noDrag.contains(dragAllow));
+  }
+  return true;
+}
+
+function clearPendingDrag() {
+  pendingDragPointerId = null;
+  window.removeEventListener("pointermove", onGlobalPointerMove);
+  window.removeEventListener("pointerup", onGlobalPointerEnd);
+  window.removeEventListener("pointercancel", onGlobalPointerEnd);
+  window.removeEventListener("blur", onGlobalPointerEnd);
+}
+
+function onRootPointerDown(e: PointerEvent) {
+  if (e.button !== 0 || !e.isPrimary) return;
+  if (!canStartHudDrag(e.target)) return;
+  clearPendingDrag();
+  pendingDragPointerId = e.pointerId;
+  pendingDragStartX = e.clientX;
+  pendingDragStartY = e.clientY;
+  window.addEventListener("pointermove", onGlobalPointerMove, { passive: true });
+  window.addEventListener("pointerup", onGlobalPointerEnd, { passive: true });
+  window.addEventListener("pointercancel", onGlobalPointerEnd, { passive: true });
+  window.addEventListener("blur", onGlobalPointerEnd, { passive: true });
+}
+
+function onGlobalPointerMove(e: PointerEvent) {
+  if (pendingDragPointerId === null || e.pointerId !== pendingDragPointerId) return;
+  if ((e.buttons & 1) === 0) {
+    clearPendingDrag();
+    return;
+  }
+  const dxCss = e.clientX - pendingDragStartX;
+  const dyCss = e.clientY - pendingDragStartY;
+  // 3px 阈值区分点击/双击与真实拖拽，确保双击切形态 100% 灵敏且不抖偏窗口
+  if (dxCss * dxCss + dyCss * dyCss < 9) return;
+
+  clearPendingDrag();
+  if (dragInvokeInFlight) return;
+  dragInvokeInFlight = true;
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const offsetDx = Math.round(dxCss * dpr);
+  const offsetDy = Math.round(dyCss * dpr);
+  isHudDragging.value = true;
+  void invoke<boolean>("begin_hud_drag", { offsetDx, offsetDy })
+    .then((started) => {
+      if (!started) {
+        isHudDragging.value = false;
+      }
+    })
+    .catch(() => {
+      isHudDragging.value = false;
+    })
+    .finally(() => {
+      dragInvokeInFlight = false;
+    });
+}
+
+function onGlobalPointerEnd() {
+  clearPendingDrag();
+}
 
 const soundMode = ref<SoundMode>(initial.sound);
 const lastActiveSound = ref<SoundMode>(initial.sound === "mute" ? "thock" : initial.sound);
 const volume = ref(initial.vol);
 const keyUpSound = ref(initial.keyUpSound);
 const spatialSound = ref(initial.spatialSound);
+const musicDucking = ref(initial.musicDucking);
+const quickSoundOpen = ref(false);
 const customPack = ref<SoundPackSummary | null>(null);
 const scopeRef = ref<InstanceType<typeof PulseScope> | null>(null);
 const statsPanelRef = ref<InstanceType<typeof StatsPanel> | null>(null);
 
 audioEngine.setKeyUpEnabled(initial.keyUpSound);
 audioEngine.setSpatialEnabled(initial.spatialSound);
+audioEngine.setMusicDuckEnabled(initial.musicDucking);
+audioEngine.setFatigueGuardEnabled(initial.fatigueGuard);
+audioEngine.setBreathingAmbienceEnabled(initial.breathingAmbience);
+
+const availableSoundModes = computed<SoundMode[]>(() =>
+  customPack.value ? SOUND_ORDER : SOUND_ORDER.filter((m) => m !== "pack")
+);
 
 let lastHitAt = 0;
+let hoverEnteredAt = 0;
 let lastActivityWallMs = Date.now();
 let hasKeyActivity = false;
 let restRemindedThisSession = false;
@@ -367,12 +432,13 @@ let recentTimestamps: number[] = [];
 let rafId = 0;
 let flowTimerId: number | null = null;
 let lyricTickerId: number | null = null;
-let onboardTimerId: number | null = null;
+let lyricTickerIntervalMs = 0;
+let lastActiveMediaSessionId = "";
+let contextHintTimer: number | null = null;
 let bumpTimer: number | null = null;
 let milestoneTimer: number | null = null;
 let soundToastTimer: number | null = null;
 let volTimer: number | null = null;
-let preloadTimer: number | null = null;
 let themeMediaQuery: MediaQueryList | null = null;
 let themeMediaQueryListener: ((event: MediaQueryListEvent) => void) | null = null;
 let snapTimer: number | null = null;
@@ -608,6 +674,21 @@ const effectiveDimmed = computed(
 const clickThroughDimmed = computed(
   () => clickThrough.value && !altOverride.value && !isHovered.value && clickThroughDim.value
 );
+const rootOpacityStyle = computed(() => {
+  if (isHudDragging.value) {
+    return { opacity: "1" };
+  }
+  if (cursorNearWidget.value && clickThrough.value && !altOverride.value) {
+    return { opacity: "0.12" };
+  }
+  if (effectiveDimmed.value) {
+    return { opacity: "0.45" };
+  }
+  if (clickThroughDimmed.value) {
+    return { opacity: String(clickThroughOpacity.value / 100) };
+  }
+  return { opacity: "1" };
+});
 
 function formatClock(secs: number): string {
   const s = Math.max(0, Math.floor(secs));
@@ -688,11 +769,11 @@ function triggerLyricsLookup(info: MediaInfo, forceRefresh = false, allowNonDedi
   lyricCandidateIdx.value = 0;
   lyricOffsetSecs.value = getTrackLyricOffset(info.title, info.artist);
 
-  // 隐私保护：默认仅对专业桌面音乐播放器自动联网查词；浏览器等来源仅在用户显式点击「手动查词」时查一次
+  // 隐私保护：默认仅对专业桌面音乐播放器自动联网查词；浏览器等来源需在设置中显式授权或点击「手动查词」
   if (
     !showLyrics.value ||
     !info.title.trim() ||
-    (!allowNonDedicated && !isDedicatedMusicSource(info.sourceApp))
+    (!allowNonDedicated && !allowBrowserLyrics.value && !isDedicatedMusicSource(info.sourceApp))
   ) {
     lyricStatus.value = "idle";
     return;
@@ -834,23 +915,42 @@ function syncLyricToLine(lineTimeSecs: number, scope: "track" | "player" = "trac
 }
 
 function syncLyricTicker() {
-  const shouldTick = mediaInfo.value.isPlaying && mediaInfo.value.hasSession;
-  if (shouldTick && lyricTickerId === null) {
-    // 40ms 内部精度检测切句（仅切行时触发 Vue），进度条数值节流至 4Hz（>=0.25s 才更新），兼得 <40ms 响应与超低 CPU
-    lyricTickerId = window.setInterval(() => {
-      if (mediaInfo.value.isPlaying && mediaInfo.value.hasSession) {
-        const pos = getLivePosSecs();
-        syncLyricSnapshot(pos, false);
-        if (Math.abs(pos - mediaDisplayPos.value) >= 0.25) {
-          mediaDisplayPos.value = pos;
-        }
-      }
-    }, 40);
-  } else if (!shouldTick && lyricTickerId !== null) {
+  const isPlayingSession = mediaInfo.value.isPlaying && mediaInfo.value.hasSession;
+  // 按需三级降频：有同步歌词 40ms(25Hz) / 仅展开抽屉看进度条 250ms(4Hz) / 其余彻底 0Hz 休眠
+  const desiredMs = !isPlayingSession
+    ? 0
+    : hasLiveLyricsView.value
+      ? 40
+      : showStats.value
+        ? 250
+        : 0;
+
+  if (desiredMs === lyricTickerIntervalMs && (desiredMs === 0 ? lyricTickerId === null : lyricTickerId !== null)) {
+    return;
+  }
+  if (lyricTickerId !== null) {
     window.clearInterval(lyricTickerId);
     lyricTickerId = null;
   }
+  lyricTickerIntervalMs = desiredMs;
+  if (desiredMs > 0) {
+    lyricTickerId = window.setInterval(() => {
+      if (mediaInfo.value.isPlaying && mediaInfo.value.hasSession) {
+        const pos = getLivePosSecs();
+        if (hasLiveLyricsView.value) {
+          syncLyricSnapshot(pos, false);
+        }
+        if (showStats.value && Math.abs(pos - mediaDisplayPos.value) >= 0.25) {
+          mediaDisplayPos.value = pos;
+        }
+      }
+    }, desiredMs);
+  }
 }
+
+watch([hasLiveLyricsView, showStats], () => {
+  syncLyricTicker();
+});
 
 function nudgeLyricOffset(delta: number) {
   lyricSyncVersion.value++;
@@ -930,6 +1030,7 @@ function applyMediaUpdate(incoming: MediaInfo) {
 }
 
 function expectedViewportHeight(): number {
+  if (ghostMode.value) return GHOST_H;
   if (compactMode.value) return COMPACT_H;
   if (showStats.value) return PANEL_H;
   return STD_H;
@@ -937,7 +1038,7 @@ function expectedViewportHeight(): number {
 
 async function syncHudWindowSize(force = false) {
   const dpr = window.devicePixelRatio || 1;
-  const key = `${compactMode.value}-${showStats.value}-${dpr.toFixed(3)}`;
+  const key = `${ghostMode.value}-${compactMode.value}-${showStats.value}-${dpr.toFixed(3)}`;
   if (!force && key === lastSyncedKey && Math.abs(window.innerHeight - expectedViewportHeight()) <= 2) {
     return;
   }
@@ -947,6 +1048,7 @@ async function syncHudWindowSize(force = false) {
       compact: compactMode.value,
       showStats: showStats.value,
       dpr,
+      ghost: ghostMode.value,
     });
   } catch {
     // ignore
@@ -963,13 +1065,20 @@ function onWindowResize() {
 }
 
 function ensureTodayBucket() {
+  // 热路径整数比对午夜时间戳：绝大多数击键 O(1) 返回，零 new Date() 对象分配
+  if (Date.now() < nextMidnightWallMs) {
+    return;
+  }
+  nextMidnightWallMs = computeNextMidnightWallMs();
   const latestKey = dateKeyForOffset(0).key;
   if (latestKey !== currentDayKey) {
     flushPersistToday();
     currentDayKey = latestKey;
     todayRecord.value = loadDailyRecord(latestKey);
     pastSixDays = buildPastSixDaysSummaries();
+    pastLifetimeBase = computePastLifetimeBase(latestKey);
     weekStats.value = mergeWeekSummaries(pastSixDays, todayRecord.value);
+    lifetimeSummary.value = mergeLifetimeSummary(pastLifetimeBase, todayRecord.value);
     celebratedGoalMins = 0;
   }
 }
@@ -989,6 +1098,7 @@ function persistToday() {
   persistDirty = true;
   if (showStats.value) {
     weekStats.value = mergeWeekSummaries(pastSixDays, todayRecord.value);
+    lifetimeSummary.value = mergeLifetimeSummary(pastLifetimeBase, todayRecord.value);
   }
   if (persistTimer === null) {
     persistTimer = window.setTimeout(() => {
@@ -1001,28 +1111,106 @@ function persistToday() {
   }
 }
 
-function persistPrefs() {
-  try {
-    localStorage.setItem("keycombo:theme", themePref.value);
-    localStorage.setItem("keycombo:sound", soundMode.value);
-    localStorage.setItem("keycombo:volume", String(volume.value));
-    localStorage.setItem("keycombo:autoDim", autoDim.value ? "1" : "0");
-    localStorage.setItem("keycombo:flowGoalMins", String(flowGoalMins.value));
-    localStorage.setItem("keycombo:ambienceVol", String(ambienceVolume.value));
-    localStorage.setItem("keycombo:antiClash", smartAntiClash.value ? "1" : "0");
-    localStorage.setItem("keycombo:showLyrics", showLyrics.value ? "1" : "0");
-    localStorage.setItem("keycombo:lyricStyle", lyricStyle.value);
-    localStorage.setItem("keycombo:dynamicColor", dynamicColor.value ? "1" : "0");
-    localStorage.setItem("keycombo:vizMode", vizMode.value);
-    localStorage.setItem("keycombo:tapeMins", String(focusTapeMins.value));
-    localStorage.setItem("keycombo:compact", compactMode.value ? "1" : "0");
-    localStorage.setItem("keycombo:keyUpSound", keyUpSound.value ? "1" : "0");
-    localStorage.setItem("keycombo:spatialSound", spatialSound.value ? "1" : "0");
-    localStorage.setItem("keycombo:clickThroughDim", clickThroughDim.value ? "1" : "0");
-    localStorage.setItem("keycombo:lyricSubMode", lyricSubMode.value);
-    localStorage.setItem("keycombo:lyricQuoteStyle", lyricQuoteStyle.value);
-  } catch {
-    // ignore
+function persistPrefs(broadcast = true) {
+  writeSharedPrefs(
+    {
+      theme: themePref.value,
+      sound: soundMode.value,
+      vol: volume.value,
+      autoDim: autoDim.value,
+      flowGoalMins: flowGoalMins.value,
+      ambienceVol: ambienceVolume.value,
+      antiClash: smartAntiClash.value,
+      showLyrics: showLyrics.value,
+      lyricStyle: lyricStyle.value,
+      dynamicColor: dynamicColor.value,
+      vizMode: vizMode.value,
+      tapeMins: focusTapeMins.value,
+      compact: compactMode.value,
+      ghostMode: ghostMode.value,
+      keyUpSound: keyUpSound.value,
+      spatialSound: spatialSound.value,
+      musicDucking: musicDucking.value,
+      fatigueGuard: fatigueGuard.value,
+      breathingAmbience: breathingAmbience.value,
+      clickThroughDim: clickThroughDim.value,
+      clickThroughOpacity: clickThroughOpacity.value,
+      lyricSubMode: lyricSubMode.value,
+      lyricQuoteStyle: lyricQuoteStyle.value,
+      comboTolerance: comboTolerance.value,
+      restRemindMins: restRemindMins.value,
+      allowBrowserLyrics: allowBrowserLyrics.value,
+    },
+    broadcast,
+    "main"
+  );
+}
+
+function reloadFromSharedPrefs(statsChanged = false) {
+  const p = readSharedPrefs();
+  const prevCompact = compactMode.value;
+  const prevGhost = ghostMode.value;
+  const prevBrowserLyrics = allowBrowserLyrics.value;
+  const prevShowLyrics = showLyrics.value;
+
+  themePref.value = p.theme;
+  soundMode.value = p.sound;
+  if (p.sound !== "mute") lastActiveSound.value = p.sound;
+  volume.value = p.vol;
+  autoDim.value = p.autoDim;
+  if (!p.autoDim) isIdleDimmed.value = false;
+  flowGoalMins.value = p.flowGoalMins;
+  ambienceVolume.value = p.ambienceVol;
+  audioEngine.setAmbienceVolume(p.ambienceVol);
+  smartAntiClash.value = p.antiClash;
+  showLyrics.value = p.showLyrics;
+  lyricStyle.value = p.lyricStyle;
+  dynamicColor.value = p.dynamicColor;
+  vizMode.value = p.vizMode;
+  if (!focusTapeRunning.value) {
+    focusTapeMins.value = p.tapeMins;
+    focusTapeRemaining.value = p.tapeMins * 60;
+  }
+  compactMode.value = p.compact;
+  ghostMode.value = p.ghostMode;
+  if (p.compact || p.ghostMode) {
+    showStats.value = false;
+  }
+  keyUpSound.value = p.keyUpSound;
+  spatialSound.value = p.spatialSound;
+  musicDucking.value = p.musicDucking;
+  fatigueGuard.value = p.fatigueGuard;
+  breathingAmbience.value = p.breathingAmbience;
+  audioEngine.setKeyUpEnabled(p.keyUpSound);
+  audioEngine.setSpatialEnabled(p.spatialSound);
+  audioEngine.setMusicDuckEnabled(p.musicDucking);
+  audioEngine.setFatigueGuardEnabled(p.fatigueGuard);
+  audioEngine.setBreathingAmbienceEnabled(p.breathingAmbience);
+  clickThroughDim.value = p.clickThroughDim;
+  clickThroughOpacity.value = p.clickThroughOpacity;
+  lyricSubMode.value = p.lyricSubMode;
+  lyricQuoteStyle.value = p.lyricQuoteStyle;
+  comboTolerance.value = p.comboTolerance;
+  restRemindMins.value = p.restRemindMins;
+  allowBrowserLyrics.value = p.allowBrowserLyrics;
+
+  if (prevCompact !== compactMode.value || prevGhost !== ghostMode.value) {
+    void syncHudWindowSize(true);
+  }
+  if (
+    (prevBrowserLyrics !== allowBrowserLyrics.value || prevShowLyrics !== showLyrics.value) &&
+    showLyrics.value &&
+    mediaInfo.value.title
+  ) {
+    triggerLyricsLookup(mediaInfo.value, true);
+  }
+  // 仅当导入 JSON 备份修改了统计数据时才重建 7 日与生涯缓存，彻底避免常规改偏好时重复读盘解析
+  if (statsChanged) {
+    todayRecord.value = loadDailyRecord(currentDayKey);
+    pastSixDays = buildPastSixDaysSummaries();
+    pastLifetimeBase = computePastLifetimeBase(currentDayKey);
+    weekStats.value = mergeWeekSummaries(pastSixDays, todayRecord.value);
+    lifetimeSummary.value = mergeLifetimeSummary(pastLifetimeBase, todayRecord.value);
   }
 }
 
@@ -1045,6 +1233,12 @@ function flashSoundToast(text: string) {
 }
 
 function onWheelVolume(ev: WheelEvent) {
+  // 滚轮防误触护盾：鼠标在 IDE / 网页滚屏扫过挂件时不接管滚轮；需悬停满 250ms 或按住 Shift 才调音
+  if (!ev.shiftKey) {
+    if (hoverEnteredAt === 0 || performance.now() - hoverEnteredAt < WHEEL_HOVER_GUARD_MS) {
+      return;
+    }
+  }
   const delta = ev.deltaY < 0 ? 0.05 : -0.05;
   const next = Math.round(Math.min(1, Math.max(0, volume.value + delta)) * 100) / 100;
   volume.value = next;
@@ -1065,16 +1259,47 @@ function onWheelVolume(ev: WheelEvent) {
 }
 
 async function toggleCompactMode() {
-  compactMode.value = !compactMode.value;
-  if (compactMode.value) {
+  if (ghostMode.value) {
+    ghostMode.value = false;
+    compactMode.value = true;
     showStats.value = false;
+  } else {
+    compactMode.value = !compactMode.value;
+    if (compactMode.value) {
+      showStats.value = false;
+    }
   }
   persistPrefs();
   await syncHudWindowSize(true);
 }
 
+async function toggleGhostMode() {
+  ghostMode.value = !ghostMode.value;
+  if (ghostMode.value) {
+    showStats.value = false;
+    compactMode.value = false;
+    flashSoundToast("空气浮层态 · 双击切回胶囊");
+  } else {
+    compactMode.value = true;
+  }
+  if (soundMode.value !== "mute") {
+    audioEngine.playEarcon("mode_switch", volume.value);
+  }
+  persistPrefs();
+  await syncHudWindowSize(true);
+}
+
+async function openSettingsWindow() {
+  try {
+    await invoke("open_settings_window");
+  } catch {
+    flashSoundToast("无法打开偏好设置窗");
+  }
+}
+
 async function toggleStatsDrawer() {
-  if (compactMode.value) {
+  if (ghostMode.value || compactMode.value) {
+    ghostMode.value = false;
     compactMode.value = false;
     showStats.value = true;
     persistPrefs();
@@ -1085,6 +1310,8 @@ async function toggleStatsDrawer() {
     isIdleDimmed.value = false;
     ensureTodayBucket();
     weekStats.value = mergeWeekSummaries(pastSixDays, todayRecord.value);
+    lifetimeSummary.value = mergeLifetimeSummary(pastLifetimeBase, todayRecord.value);
+    triggerContextualHint("drawer", "右键音色钮直选轴体 · 悬停滚轮调音量", 3600);
   }
   await syncHudWindowSize(true);
 }
@@ -1278,6 +1505,13 @@ function updateSpatialSound(next: boolean) {
   flashSoundToast(next ? "左右空间声像 · 已开启" : "左右空间声像 · 已关闭");
 }
 
+function updateMusicDucking(next: boolean) {
+  musicDucking.value = next;
+  audioEngine.setMusicDuckEnabled(next);
+  persistPrefs();
+  flashSoundToast(next ? "放歌敲键自动柔退 · 已开启" : "放歌敲键自动柔退 · 已关闭");
+}
+
 function selectCustomPack() {
   if (!customPack.value) return;
   soundMode.value = "pack";
@@ -1364,6 +1598,11 @@ function toggleFocusTapePause() {
 }
 
 async function toggleFocusTape() {
+  if (focusBreakRunning.value) {
+    focusBreakRunning.value = false;
+    focusBreakRemaining.value = 5 * 60;
+  }
+  focusTapeBreakOffer.value = false;
   if (focusTapeRunning.value) {
     focusTapeRunning.value = false;
     focusTapePaused.value = false;
@@ -1382,6 +1621,40 @@ async function toggleFocusTape() {
     await handleMediaPlayPause();
   } else if (!mediaInfo.value.isPlaying && !spectrumActive.value && ambienceMode.value === "off") {
     updateAmbienceMode("rain");
+  }
+}
+
+function toggleFocusBreak() {
+  focusTapeBreakOffer.value = false;
+  if (focusBreakRunning.value) {
+    focusBreakRunning.value = false;
+    focusBreakRemaining.value = 5 * 60;
+    flashSoundToast("休整已结束 · 随时开启下一卷");
+    return;
+  }
+  focusBreakRunning.value = true;
+  focusBreakRemaining.value = 5 * 60;
+  flashSoundToast("Side B · 5 分钟休整倒计时");
+}
+
+async function cycleMediaSession() {
+  try {
+    const sessions = await invoke<MediaSessionSummary[]>("list_media_sessions");
+    if (sessions.length <= 1) {
+      flashSoundToast(
+        sessions.length === 1 ? `当前唯一媒体源 · ${sessions[0].label}` : "暂无可切换的媒体源"
+      );
+      return;
+    }
+    const curIdx = sessions.findIndex(
+      (s) => s.appId === lastActiveMediaSessionId || s.label === mediaInfo.value.sourceApp
+    );
+    const next = sessions[(curIdx + 1) % sessions.length];
+    lastActiveMediaSessionId = next.appId;
+    await invoke("set_preferred_media_session", { appId: next.appId });
+    flashSoundToast(`已锁定媒体源 · ${next.label}`);
+  } catch {
+    flashSoundToast("媒体源切换暂不可用");
   }
 }
 
@@ -1490,38 +1763,20 @@ async function handleMediaSeek(positionSecs: number) {
   }
 }
 
-function dismissOnboarding() {
-  if (onboardingHint.value !== null) {
-    onboardingHint.value = null;
-    try {
-      localStorage.setItem("keycombo:onboarded", "1");
-    } catch {
-      // ignore
-    }
-  }
-  if (onboardTimerId !== null) {
-    window.clearInterval(onboardTimerId);
-    onboardTimerId = null;
-  }
-}
-
-function startOnboardingIfNeeded() {
+function triggerContextualHint(id: string, text: string, durationMs = 3800) {
+  const storageKey = `keycombo:hint:${id}`;
   try {
-    if (localStorage.getItem("keycombo:onboarded") === "1") return;
+    if (localStorage.getItem(storageKey) === "1") return;
+    localStorage.setItem(storageKey, "1");
   } catch {
     return;
   }
-  const tips = ["Apple Music 封面取色与歌词", "悬停频谱槽盲操切歌", "双击折叠灵动音乐胶囊"];
-  let step = 0;
-  onboardingHint.value = tips[0];
-  onboardTimerId = window.setInterval(() => {
-    step += 1;
-    if (step >= tips.length) {
-      dismissOnboarding();
-    } else {
-      onboardingHint.value = tips[step];
-    }
-  }, 3000);
+  onboardingHint.value = text;
+  if (contextHintTimer !== null) window.clearTimeout(contextHintTimer);
+  contextHintTimer = window.setTimeout(() => {
+    onboardingHint.value = null;
+    contextHintTimer = null;
+  }, durationMs);
 }
 
 function showOledBanner(text: string, durationMs = 1500) {
@@ -1533,7 +1788,6 @@ function showOledBanner(text: string, durationMs = 1500) {
 }
 
 function onKeyPulse(kind: KeyKind, category: AppCategory, pan = 0) {
-  dismissOnboarding();
   ensureTodayBucket();
   const now = performance.now();
   lastActivityWallMs = Date.now();
@@ -1549,9 +1803,21 @@ function onKeyPulse(kind: KeyKind, category: AppCategory, pan = 0) {
       lastHitAt = now;
     }
     recordKeystroke(todayRecord.value, kind, category, combo.value, kpm.value);
+    if (mediaInfo.value.isPlaying && mediaInfo.value.title) {
+      recordTrackKeystroke(
+        todayRecord.value,
+        mediaInfo.value.title,
+        mediaInfo.value.artist,
+        kind,
+        combo.value,
+        kpm.value
+      );
+    }
     persistToday();
     scopeRef.value?.injectPulse(kind, false);
-    audioEngine.play(kind, effectiveSound, volume.value, combo.value, pan);
+    if (!micMuted.value && !screenLocked.value) {
+      audioEngine.play(kind, effectiveSound, volume.value, combo.value, pan);
+    }
     return;
   }
 
@@ -1564,6 +1830,7 @@ function onKeyPulse(kind: KeyKind, category: AppCategory, pan = 0) {
     recentTimestamps.shift();
   }
   kpm.value = Math.round((recentTimestamps.length * 60000) / KPM_WINDOW_MS);
+  audioEngine.updateTypingKpm(kpm.value);
 
   recordKeystroke(todayRecord.value, kind, category, combo.value, kpm.value);
   if (mediaInfo.value.isPlaying && mediaInfo.value.title) {
@@ -1600,7 +1867,9 @@ function onKeyPulse(kind: KeyKind, category: AppCategory, pan = 0) {
   }, 60);
 
   scopeRef.value?.injectPulse(kind, isMilestone);
-  audioEngine.play(kind, effectiveSound, volume.value, combo.value, pan);
+  if (!micMuted.value && !screenLocked.value) {
+    audioEngine.play(kind, effectiveSound, volume.value, combo.value, pan);
+  }
   if (effectiveSound === "synth" && kind === "enter") {
     currentChord.value = audioEngine.getCurrentChordName();
   }
@@ -1608,7 +1877,7 @@ function onKeyPulse(kind: KeyKind, category: AppCategory, pan = 0) {
 }
 
 function onKeyRelease(kind: KeyKind, pan = 0) {
-  if (!keyUpSound.value || soundMode.value === "mute") return;
+  if (!keyUpSound.value || soundMode.value === "mute" || micMuted.value || screenLocked.value) return;
   const effectiveSound: SoundMode = isAntiClashingNow.value ? "topre" : soundMode.value;
   audioEngine.playRelease(kind, effectiveSound, volume.value, pan);
 }
@@ -1623,23 +1892,59 @@ function tickFrame() {
   const now = performance.now();
   if (combo.value > 0 && lastHitAt > 0) {
     const elapsed = now - lastHitAt;
-    if (elapsed >= COMBO_WINDOW_MS) {
+    const winMs = comboWindowMs.value;
+    if (elapsed >= winMs) {
       combo.value = 0;
       decayProgress.value = 0;
     } else {
-      decayProgress.value = Math.max(0, ((COMBO_WINDOW_MS - elapsed) / COMBO_WINDOW_MS) * 100);
+      decayProgress.value = Math.max(0, ((winMs - elapsed) / winMs) * 100);
     }
-  } else if (kpm.value > 0) {
+  }
+  // 独立于连击窗口持续推进 KPM 滑动窗口，避免停敲前 2.4s 电平表与 KPM 冻结不回落
+  if (kpm.value > 0 || recentTimestamps.length > 0) {
     const cutoff = now - KPM_WINDOW_MS;
     while (recentTimestamps.length > 0 && recentTimestamps[0] < cutoff) {
       recentTimestamps.shift();
     }
-    kpm.value = Math.round((recentTimestamps.length * 60000) / KPM_WINDOW_MS);
+    const nextKpm = Math.round((recentTimestamps.length * 60000) / KPM_WINDOW_MS);
+    if (nextKpm !== kpm.value) {
+      kpm.value = nextKpm;
+      audioEngine.updateTypingKpm(nextKpm);
+    }
   }
   // 仅在存在活跃连击或 KPM 衰减时继续运行 RAF，静止后 0% CPU 休眠
   if (combo.value > 0 || kpm.value > 0) {
     rafId = requestAnimationFrame(tickFrame);
   }
+}
+
+function handleSoundButtonClick(ev: MouseEvent) {
+  if (ev.shiftKey) {
+    quickSoundOpen.value = false;
+    toggleMuteShortcut();
+    return;
+  }
+  if (quickSoundOpen.value) {
+    quickSoundOpen.value = false;
+    return;
+  }
+  void cycleSoundMode();
+}
+
+function handleSoundButtonAuxClick(ev: MouseEvent) {
+  if (ev.button === 1) {
+    quickSoundOpen.value = false;
+    toggleMuteShortcut();
+  }
+}
+
+function toggleQuickSoundMenu() {
+  quickSoundOpen.value = !quickSoundOpen.value;
+}
+
+async function pickQuickSoundMode(mode: SoundMode) {
+  quickSoundOpen.value = false;
+  await selectSoundMode(mode);
 }
 
 async function cycleSoundMode() {
@@ -1684,11 +1989,13 @@ function toggleMuteShortcut() {
   if (soundMode.value === "mute") {
     soundMode.value = lastActiveSound.value;
     if (volume.value === 0) volume.value = 0.45;
+    audioEngine.playEarcon("unmute", volume.value);
     const playMode: SoundMode = isAntiClashingNow.value ? "topre" : soundMode.value;
     audioEngine.play("char", playMode, volume.value, Math.max(1, combo.value), 0);
   } else {
     lastActiveSound.value = soundMode.value;
     soundMode.value = "mute";
+    audioEngine.playEarcon("mute", Math.max(0.25, volume.value));
   }
   persistPrefs();
   flashVolumeHud();
@@ -1699,7 +2006,7 @@ async function toggleClickThrough() {
 }
 
 async function openContextMenu() {
-  await invoke("show_context_menu", { compact: compactMode.value });
+  await invoke("show_context_menu", { compact: compactMode.value, ghost: ghostMode.value });
 }
 
 async function handleCloseButton(ev: MouseEvent) {
@@ -1711,6 +2018,19 @@ async function handleCloseButton(ev: MouseEvent) {
 }
 
 function onLocalKeydown(ev: KeyboardEvent) {
+  if (ev.key === "Escape" && quickSoundOpen.value) {
+    quickSoundOpen.value = false;
+    return;
+  }
+  if (ev.code === "Space" && showStats.value) {
+    const tag = (ev.target as HTMLElement | null)?.tagName;
+    if (tag !== "INPUT" && tag !== "TEXTAREA") {
+      if (statsPanelRef.value?.handleSpaceSync()) {
+        ev.preventDefault();
+        return;
+      }
+    }
+  }
   if (ev.key === "Escape" && showStats.value) {
     if (statsPanelRef.value?.handleEscape()) {
       return;
@@ -1724,26 +2044,86 @@ function onLocalKeydown(ev: KeyboardEvent) {
 
 function onMouseEnterRoot() {
   isHovered.value = true;
+  hoverEnteredAt = performance.now();
   isIdleDimmed.value = false;
 }
 
 function onMouseLeaveRoot() {
   isHovered.value = false;
+  hoverEnteredAt = 0;
+  quickSoundOpen.value = false;
   lastActivityWallMs = Math.max(lastActivityWallMs, Date.now() - IDLE_DIM_MS + 4000);
+}
+
+function applySystemQuietAudio(nextMicMuted: boolean, nextScreenLocked: boolean) {
+  const wasQuiet = micMuted.value || screenLocked.value;
+  const wasLocked = screenLocked.value;
+  micMuted.value = nextMicMuted;
+  screenLocked.value = nextScreenLocked;
+  const isQuiet = nextMicMuted || nextScreenLocked;
+
+  if (isQuiet && !wasQuiet) {
+    if (ambienceMode.value !== "off") {
+      ambienceBeforeQuiet = ambienceMode.value;
+      audioEngine.setAmbience("off", 0);
+    }
+  } else if (!isQuiet && wasQuiet) {
+    if (ambienceBeforeQuiet && ambienceMode.value === ambienceBeforeQuiet) {
+      audioEngine.setAmbience(ambienceMode.value, ambienceVolume.value);
+    }
+    ambienceBeforeQuiet = null;
+  }
+
+  if (nextScreenLocked && !wasLocked) {
+    if (focusTapeRunning.value && !focusTapePaused.value) {
+      focusTapePaused.value = true;
+      tapeAutoPausedByLock = true;
+    }
+  } else if (!nextScreenLocked && wasLocked) {
+    if (tapeAutoPausedByLock && focusTapeRunning.value && focusTapePaused.value) {
+      tapeAutoPausedByLock = false;
+      flashSoundToast("锁屏期间已自动暂停专注磁带");
+    } else {
+      tapeAutoPausedByLock = false;
+    }
+  }
+}
+
+async function applySceneFromMenu(id: ScenePresetId) {
+  await applyScenePreset(id, "main");
+  reloadFromSharedPrefs(false);
+  const item = SCENE_PRESETS.find((p) => p.id === id);
+  flashSoundToast(`场景已切至 · ${item?.title ?? id}`);
 }
 
 function syncAudioFeedbackState() {
   void invoke("set_audio_feedback_state", {
-    ambienceActive: ambienceMode.value !== "off",
-    keySoundActive: soundMode.value !== "mute" && volume.value > 0.01,
+    ambienceActive: ambienceMode.value !== "off" && !micMuted.value && !screenLocked.value,
+    keySoundActive: soundMode.value !== "mute" && volume.value > 0.01 && !micMuted.value,
+    spectrumNeeded: !ghostMode.value,
+    isMuted: soundMode.value === "mute",
+    darkTheme: !isLight.value,
   }).catch(() => {
     // ignore
   });
 }
 
-watch([ambienceMode, soundMode, () => volume.value > 0.01], () => {
+watch(isLight, () => {
   syncAudioFeedbackState();
 });
+
+watch([ambienceMode, soundMode, () => volume.value > 0.01, ghostMode, micMuted, screenLocked], () => {
+  syncAudioFeedbackState();
+});
+
+// 声学智能联动：音乐播放或系统音频频谱活跃时自动触发敲键 Ducking 柔退
+watch(
+  () => mediaInfo.value.isPlaying || spectrumActive.value,
+  (active) => {
+    audioEngine.setMusicActive(active);
+  },
+  { immediate: true }
+);
 
 onMounted(async () => {
   themeMediaQuery = window.matchMedia("(prefers-color-scheme: light)");
@@ -1752,15 +2132,10 @@ onMounted(async () => {
     systemPrefersLight.value = event.matches;
   };
   themeMediaQuery.addEventListener("change", themeMediaQueryListener);
-  preloadTimer = window.setTimeout(() => {
-    void audioEngine.preloadAllBuiltinPresets();
-    preloadTimer = null;
-  }, 2200);
   syncAudioFeedbackState();
   window.addEventListener("keydown", onLocalKeydown);
   window.addEventListener("resize", onWindowResize);
   window.addEventListener("beforeunload", flushPersistToday);
-  startOnboardingIfNeeded();
 
   await syncHudWindowSize(true);
 
@@ -1778,12 +2153,29 @@ onMounted(async () => {
         focusTapeRunning.value = false;
         focusTapePaused.value = false;
         focusTapeRemaining.value = focusTapeMins.value * 60;
+        focusTapeBreakOffer.value = true;
         ensureTodayBucket();
         todayRecord.value.completedTapes += 1;
+        lifetimeSummary.value = mergeLifetimeSummary(pastLifetimeBase, todayRecord.value);
         persistToday();
-        showOledBanner(`磁带 ${focusTapeMins.value}m 完成 · 歇一会`, 5000);
+        if (ambienceMode.value !== "off") {
+          ambienceMode.value = "off";
+          audioEngine.setAmbience("off", ambienceVolume.value);
+        }
+        showOledBanner(`磁带 ${focusTapeMins.value}m 完成 · 歇 5 分钟`, 6000);
         if (soundMode.value !== "mute") {
-          audioEngine.playGoalReached(Math.max(0.35, volume.value));
+          audioEngine.playEarcon("tape_done", Math.max(0.38, volume.value));
+        }
+      }
+    } else if (focusBreakRunning.value) {
+      if (focusBreakRemaining.value > 1) {
+        focusBreakRemaining.value -= 1;
+      } else {
+        focusBreakRunning.value = false;
+        focusBreakRemaining.value = 5 * 60;
+        showOledBanner("5m 休整完毕 · 准备下一卷", 4500);
+        if (soundMode.value !== "mute" && !micMuted.value && !screenLocked.value) {
+          audioEngine.playEarcon("unmute", Math.max(0.32, volume.value));
         }
       }
     }
@@ -1806,7 +2198,12 @@ onMounted(async () => {
     if (idleMs <= FLOW_IDLE_BREAK_MS) {
       sessionFlowSecs.value += 1;
       if (mediaInfo.value.isPlaying && mediaInfo.value.title) {
-        recordTrackSecond(todayRecord.value, mediaInfo.value.title, mediaInfo.value.artist);
+        recordTrackSecond(
+          todayRecord.value,
+          mediaInfo.value.title,
+          mediaInfo.value.artist,
+          sessionFlowSecs.value >= FLOW_WARMUP_SECS
+        );
       }
 
       if (sessionFlowSecs.value >= FLOW_WARMUP_SECS) {
@@ -1827,7 +2224,7 @@ onMounted(async () => {
             // ignore
           }
           showOledBanner(`目标达成 · ${flowGoalMins.value}m 心流`, 3600);
-          if (soundMode.value !== "mute") {
+          if (soundMode.value !== "mute" && !micMuted.value && !screenLocked.value) {
             audioEngine.playGoalReached(volume.value);
           }
           persistToday();
@@ -1836,9 +2233,13 @@ onMounted(async () => {
         }
       }
 
-      if (sessionFlowSecs.value >= REST_REMIND_SECS && !restRemindedThisSession) {
+      if (
+        restRemindMins.value > 0 &&
+        sessionFlowSecs.value >= restRemindMins.value * 60 &&
+        !restRemindedThisSession
+      ) {
         restRemindedThisSession = true;
-        showOledBanner("已专注 45m · 歇一会", 6000);
+        showOledBanner(`已专注 ${restRemindMins.value}m · 歇一会`, 6000);
       }
     } else if (sessionFlowSecs.value > 0) {
       persistToday();
@@ -1854,6 +2255,11 @@ onMounted(async () => {
     codeOnly.value = status.codeOnly;
     autostart.value = status.autostart;
     hotkeyMode.value = status.hotkeyMode;
+    if (typeof status.proximityDodge === "boolean") {
+      proximityDodge.value = status.proximityDodge;
+    }
+    applySystemQuietAudio(Boolean(status.micMuted), Boolean(status.screenLocked));
+    syncAudioFeedbackState();
   } catch {
     // ignore
   }
@@ -1904,12 +2310,17 @@ onMounted(async () => {
       const el = chassisRef.value;
       if (!el) return;
       if (!ev.payload.active || ev.payload.bands.length === 0) {
-        if (smoothBeatEnergy > 0 || smoothVocalEnergy > 0) {
+        if (smoothBeatEnergy > 0 || smoothVocalEnergy > 0 || lastWrittenBeat !== 0) {
           smoothBeatEnergy = 0;
           smoothVocalEnergy = 0;
+          lastWrittenBeat = 0;
+          lastWrittenVocal = 0;
           el.style.setProperty("--beat-energy", "0");
           el.style.setProperty("--vocal-energy", "0");
-          for (let k = 0; k < 5; k++) el.style.setProperty(`--eq${k}`, "0");
+          for (let k = 0; k < 5; k++) {
+            lastWrittenEq[k] = 0;
+            el.style.setProperty(`--eq${k}`, "0");
+          }
         }
         return;
       }
@@ -1928,24 +2339,72 @@ onMounted(async () => {
           ? smoothVocalEnergy * 0.4 + vocalRaw * 0.6
           : smoothVocalEnergy * 0.8 + vocalRaw * 0.2;
 
-      el.style.setProperty("--beat-energy", smoothBeatEnergy.toFixed(3));
-      el.style.setProperty("--vocal-energy", smoothVocalEnergy.toFixed(3));
+      // 变化阈值跳过（< 0.025 不写 CSS 变量），减少双径向渐变层与 5 柱 EQ 的无效重绘
+      if (Math.abs(smoothBeatEnergy - lastWrittenBeat) >= 0.025) {
+        lastWrittenBeat = smoothBeatEnergy;
+        el.style.setProperty("--beat-energy", smoothBeatEnergy.toFixed(2));
+      }
+      if (Math.abs(smoothVocalEnergy - lastWrittenVocal) >= 0.025) {
+        lastWrittenVocal = smoothVocalEnergy;
+        el.style.setProperty("--vocal-energy", smoothVocalEnergy.toFixed(2));
+      }
 
-      // 5 柱迷你均衡器采样频段（低音 / 暖中低 / 人声 / 明亮中高频 / 空气泛音）
-      const eqPick = [1, 4, 8, 12, 16];
-      for (let k = 0; k < 5; k++) {
-        const v = Math.min(1, Math.max(0, (b[eqPick[k]] ?? 0) / 100));
-        el.style.setProperty(`--eq${k}`, v.toFixed(2));
+      // 5 柱迷你均衡器采样频段（仅在紧凑胶囊态可见时写入，标准态跳过 5 次无效 DOM 写操作）
+      if (compactMode.value) {
+        const eqPick = [1, 4, 8, 12, 16];
+        for (let k = 0; k < 5; k++) {
+          const v = Math.min(1, Math.max(0, (b[eqPick[k]] ?? 0) / 100));
+          if (Math.abs(v - lastWrittenEq[k]) >= 0.03) {
+            lastWrittenEq[k] = v;
+            el.style.setProperty(`--eq${k}`, v.toFixed(2));
+          }
+        }
       }
     })
   );
   unlisteners.push(
     await listen<InteractionStatusPayload>("interaction-status", (ev) => {
+      const prevLocked = clickThrough.value;
       clickThrough.value = ev.payload.clickThrough;
       altOverride.value = ev.payload.altOverride;
       codeOnly.value = ev.payload.codeOnly;
       autostart.value = ev.payload.autostart;
       hotkeyMode.value = ev.payload.hotkeyMode;
+      if (typeof ev.payload.proximityDodge === "boolean") {
+        proximityDodge.value = ev.payload.proximityDodge;
+      }
+      applySystemQuietAudio(Boolean(ev.payload.micMuted), Boolean(ev.payload.screenLocked));
+      if (prevLocked !== ev.payload.clickThrough) {
+        if (soundMode.value !== "mute" && !micMuted.value) {
+          audioEngine.playEarcon(ev.payload.clickThrough ? "lock" : "unlock", volume.value);
+        }
+        if (ev.payload.clickThrough) {
+          triggerContextualHint("clickthrough", "穿透已开 · 长按 Alt 可临时拖动", 4000);
+        }
+      }
+    })
+  );
+  unlisteners.push(
+    await listen<ScenePresetId>("ctx-apply-scene", (ev) => {
+      if (ev.payload === "deep_code" || ev.payload === "music_flow" || ev.payload === "silent_log") {
+        void applySceneFromMenu(ev.payload);
+      }
+    })
+  );
+  unlisteners.push(
+    await listen<boolean>("cursor-proximity", (ev) => {
+      cursorNearWidget.value = Boolean(ev.payload);
+    })
+  );
+  unlisteners.push(
+    await listen<PrefsChangedPayload>("prefs-changed", (ev) => {
+      if (ev.payload?.sender === "main") return;
+      reloadFromSharedPrefs(Boolean(ev.payload?.statsChanged));
+    })
+  );
+  unlisteners.push(
+    await listen("ctx-toggle-ghost", () => {
+      void toggleGhostMode();
     })
   );
   unlisteners.push(
@@ -1985,6 +2444,14 @@ onMounted(async () => {
     })
   );
   unlisteners.push(
+    await listen<boolean>("hud-drag-state", (ev) => {
+      isHudDragging.value = Boolean(ev.payload);
+      if (!ev.payload) {
+        clearPendingDrag();
+      }
+    })
+  );
+  unlisteners.push(
     await listen<string[]>("snapped-edges", () => {
       snapPulse.value = true;
       if (snapTimer !== null) window.clearTimeout(snapTimer);
@@ -2001,6 +2468,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  clearPendingDrag();
   flushPersistToday();
   window.removeEventListener("keydown", onLocalKeydown);
   window.removeEventListener("resize", onWindowResize);
@@ -2010,13 +2478,12 @@ onBeforeUnmount(() => {
   if (lyricsAbort) lyricsAbort.abort();
   if (flowTimerId !== null) window.clearInterval(flowTimerId);
   if (lyricTickerId !== null) window.clearInterval(lyricTickerId);
-  if (onboardTimerId !== null) window.clearInterval(onboardTimerId);
+  if (contextHintTimer !== null) window.clearTimeout(contextHintTimer);
   if (bumpTimer !== null) window.clearTimeout(bumpTimer);
   if (milestoneTimer !== null) window.clearTimeout(milestoneTimer);
   if (lyricMilestoneTimer !== null) window.clearTimeout(lyricMilestoneTimer);
   if (soundToastTimer !== null) window.clearTimeout(soundToastTimer);
   if (volTimer !== null) window.clearTimeout(volTimer);
-  if (preloadTimer !== null) window.clearTimeout(preloadTimer);
   if (themeMediaQuery && themeMediaQueryListener) {
     themeMediaQuery.removeEventListener("change", themeMediaQueryListener);
   }
@@ -2053,28 +2520,61 @@ function vuCellClass(index: number): string {
 </script>
 
 <template>
-  <!-- 顶部主控区滚轮调节敲键音量（抽屉内不触发） + 右键原生菜单 + 空闲 15s 自动淡隐 -->
+  <!-- 顶部主控区滚轮调节敲键音量（悬停 250ms 防误触） + 右键原生菜单 + 空闲/穿透/光标避让平滑透明度 -->
   <div
-    class="group h-full w-full p-[5px] select-none transition-opacity"
-    :class="
-      effectiveDimmed
-        ? 'opacity-45 duration-500'
-        : clickThroughDimmed
-          ? 'opacity-[0.72] duration-200'
-          : 'opacity-100 duration-100'
-    "
+    class="group h-full w-full select-none transition-opacity"
+    :class="[
+      ghostMode ? 'p-0' : 'p-[5px]',
+      isHudDragging ? '!cursor-grabbing' : '',
+      cursorNearWidget && clickThrough && !altOverride
+        ? 'duration-150'
+        : effectiveDimmed
+          ? 'duration-500'
+          : 'duration-200',
+    ]"
+    :style="rootOpacityStyle"
+    @pointerdown="onRootPointerDown"
+    @dragstart.prevent
     @mouseenter="onMouseEnterRoot"
     @mouseleave="onMouseLeaveRoot"
     @contextmenu.prevent="openContextMenu"
   >
+    <!-- 0. 空气浮层态（340×50 无底框纯词/微波形，极致空气化零遮挡） -->
+    <GhostOverlay
+      v-if="ghostMode"
+      :has-live-lyrics="hasLiveLyricsView"
+      :lyric-snap="lyricSnap"
+      :lyric-style="lyricStyle"
+      :accent-hex="panelAccent.hex"
+      :light="isLight"
+      :is-playing="mediaInfo.isPlaying"
+      :now-playing-line="nowPlayingLine"
+      :milestone-flash="lyricMilestoneFlash"
+      :get-lyric-clock="getLyricClockSecs"
+      :sync-version="lyricSyncVersion"
+      :combo="combo"
+      :kpm="kpm"
+      :bottom-rail-pct="bottomRailPct"
+      :toast-text="transientOverlay"
+      :focus-tape-running="focusTapeRunning"
+      :focus-tape-paused="focusTapePaused"
+      :focus-tape-clock="formatClock(focusTapeRemaining)"
+      :dragging="isHudDragging"
+      @wheel.prevent="onWheelVolume"
+      @exit-ghost="toggleGhostMode"
+    />
+
     <!-- 单一雕塑感一体化机身（曜石黑 / 暖白陶双材质统一视觉语言 + 专辑双色弥散氛围光） -->
     <div
+      v-else
       ref="chassisRef"
-      data-tauri-drag-region
-      class="relative flex h-full w-full cursor-grab flex-col overflow-hidden transition-all duration-200 active:cursor-grabbing"
+      class="relative flex h-full w-full flex-col overflow-hidden"
       :class="[
         compactMode ? 'rounded-[14px]' : 'rounded-[16px]',
         isLight ? 'surface-field' : 'surface-obsidian',
+        isHudDragging
+          ? 'cursor-grabbing transition-none'
+          : 'cursor-grab transition-[box-shadow,border-color] duration-150 active:cursor-grabbing',
         altOverride
           ? 'ring-2 ring-amber-400/90'
           : snapPulse
@@ -2098,17 +2598,15 @@ function vuCellClass(index: number): string {
       <!-- 1. 进化版双行 Apple Music 灵动歌词胶囊（324×52：旋转黑胶封面 + 零裁切动态歌词 + 5 柱实时均衡器 + 连击） -->
       <div
         v-if="compactMode"
-        data-tauri-drag-region
         class="group/mini relative z-10 flex h-full w-full items-center gap-2.5 px-3"
-        :title="`双击${hotkeyPrefixLabel ? `或 ${hotkeyPrefixLabel}+P ` : ''}展开标准仪表 · 悬停可切歌/开抽屉 · 滚轮调敲键音量`"
+        :title="`任意处拖拽（按住 Shift 禁用磁吸）· 双击${hotkeyPrefixLabel ? `或 ${hotkeyPrefixLabel}+P ` : ''}展开标准仪表 · 滚轮调敲键音量`"
         @dblclick.stop="toggleCompactMode"
         @wheel.prevent="onWheelVolume"
       >
         <!-- 左侧：放歌时显示缓慢旋转的迷你黑胶唱片（带斜纹反光与专辑微光晕）；无歌时显示连击数 -->
         <div
           v-if="mediaInfo.coverDataUrl && (mediaInfo.isPlaying || spectrumActive)"
-          data-tauri-drag-region
-          class="relative h-[32px] w-[32px] shrink-0 overflow-hidden rounded-full border transition-shadow duration-500"
+          class="pointer-events-none relative h-[32px] w-[32px] shrink-0 overflow-hidden rounded-full border transition-shadow duration-500"
           :style="
             mediaInfo.isPlaying
               ? { boxShadow: `0 0 11px -1px ${panelAccent.hex}55` }
@@ -2119,6 +2617,7 @@ function vuCellClass(index: number): string {
           <img
             :src="mediaInfo.coverDataUrl"
             alt=""
+            draggable="false"
             class="vinyl-spin h-full w-full scale-[1.16] object-cover"
             :class="mediaInfo.isPlaying ? '' : 'vinyl-paused'"
           />
@@ -2134,8 +2633,7 @@ function vuCellClass(index: number): string {
         </div>
         <div
           v-else
-          data-tauri-drag-region
-          class="flex shrink-0 items-baseline gap-0.5 transition-transform duration-75"
+          class="pointer-events-none flex shrink-0 items-baseline gap-0.5 transition-transform duration-75"
           :class="bump ? '-translate-y-[1px]' : 'translate-y-0'"
         >
           <span class="font-tech text-[10px] font-semibold" :style="{ color: accent.hex }">×</span>
@@ -2148,11 +2646,10 @@ function vuCellClass(index: number): string {
         </div>
 
         <!-- 中间：优先提示 -> 零裁切动态双行歌词 -> 无歌词放歌时微频谱+歌名 -> 纯敲键频谱 -->
-        <div data-tauri-drag-region class="relative flex h-[38px] min-w-0 flex-1 flex-col justify-center">
+        <div class="relative flex h-[38px] min-w-0 flex-1 flex-col justify-center">
           <span
             v-if="soundToastText"
-            data-tauri-drag-region
-            class="truncate text-[11px] leading-none font-semibold"
+            class="pointer-events-none truncate text-[11px] leading-none font-semibold"
             :style="{ color: panelAccent.hex }"
           >
             {{ soundToastText }}
@@ -2160,8 +2657,7 @@ function vuCellClass(index: number): string {
 
           <div
             v-else-if="hasLiveLyricsView"
-            data-tauri-drag-region
-            class="h-full w-full transition-opacity duration-200"
+            class="pointer-events-none h-full w-full transition-opacity duration-200"
             :class="mediaInfo.isPlaying ? 'opacity-100' : 'opacity-65'"
           >
             <LyricStage
@@ -2180,12 +2676,10 @@ function vuCellClass(index: number): string {
 
           <div
             v-else-if="nowPlayingLine && (mediaInfo.isPlaying || combo === 0)"
-            data-tauri-drag-region
-            class="flex flex-col justify-center transition-opacity duration-200"
+            class="pointer-events-none flex flex-col justify-center transition-opacity duration-200"
             :class="mediaInfo.isPlaying ? 'opacity-100' : 'opacity-65'"
           >
             <span
-              data-tauri-drag-region
               class="font-lyric truncate text-[12px] leading-[18px] font-bold"
               :class="isLight ? 'text-zinc-900' : 'text-zinc-100'"
             >
@@ -2193,7 +2687,6 @@ function vuCellClass(index: number): string {
             </span>
             <span
               v-if="mediaInfo.artist"
-              data-tauri-drag-region
               class="truncate text-[9.5px] leading-[14px] font-medium"
               :class="isLight ? 'text-zinc-500' : 'text-zinc-400'"
             >
@@ -2201,7 +2694,7 @@ function vuCellClass(index: number): string {
             </span>
           </div>
 
-          <div v-else data-tauri-drag-region class="h-[22px] w-full">
+          <div v-else class="pointer-events-none h-[22px] w-full">
             <PulseScope
               ref="scopeRef"
               :accent-hex="accent.hex"
@@ -2211,9 +2704,9 @@ function vuCellClass(index: number): string {
             />
           </div>
 
-          <!-- 悬停灵动胶囊：右侧优雅浮现半透明毛玻璃微控条（不遮盖左侧正在演唱的歌词！） -->
+          <!-- 悬停灵动胶囊：右侧优雅浮现半透明毛玻璃微控条（拖拽中自动退隐不挡视野，且空白渐变处仍可拖） -->
           <div
-            v-if="mediaInfo.hasSession"
+            v-if="mediaInfo.hasSession && !isHudDragging"
             class="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center pl-4 opacity-0 transition-all duration-150 group-hover/mini:pointer-events-auto group-hover/mini:opacity-100"
             :style="{
               background: isLight
@@ -2299,15 +2792,15 @@ function vuCellClass(index: number): string {
 
           <span
             v-if="volumeHudVisible"
-            class="font-tech shrink-0 text-[9.5px] font-semibold"
+            class="font-tech flex shrink-0 items-center gap-1 text-[9.5px] font-semibold"
             :style="{ color: panelAccent.hex }"
           >
+            <Keyboard class="h-2.5 w-2.5 shrink-0" />
             {{ soundMode === "mute" ? "静音" : `${Math.round(volume * 100)}%` }}
           </span>
           <span
             v-else-if="focusTapeRunning && !mediaInfo.isPlaying && !spectrumActive"
-            data-tauri-drag-region
-            class="font-tech flex shrink-0 items-center gap-1 text-[10px] leading-none font-semibold"
+            class="font-tech pointer-events-none flex shrink-0 items-center gap-1 text-[10px] leading-none font-semibold"
             :class="focusTapePaused ? 'text-amber-500' : 'text-rose-500'"
             :title="focusTapePaused ? '专注磁带已暂停' : '专注磁带录制中'"
           >
@@ -2319,8 +2812,7 @@ function vuCellClass(index: number): string {
           </span>
           <span
             v-else-if="mediaInfo.coverDataUrl && (mediaInfo.isPlaying || spectrumActive)"
-            data-tauri-drag-region
-            class="font-num flex shrink-0 items-center gap-1 text-[12.5px] leading-none font-bold"
+            class="font-num pointer-events-none flex shrink-0 items-center gap-1 text-[12.5px] leading-none font-bold"
             :style="{ color: combo > 0 ? accent.hex : undefined }"
             :class="combo > 0 ? '' : isLight ? 'text-zinc-400' : 'text-zinc-500'"
           >
@@ -2367,14 +2859,13 @@ function vuCellClass(index: number): string {
       <!-- 2. 标准音乐节律台（388×98 -> 86px 主行）+ 一体化 4-Tab 抽屉（388×384） -->
       <template v-else>
         <div
-          data-tauri-drag-region
           class="relative z-10 flex h-[86px] shrink-0 items-stretch gap-2.5 px-3.5 pt-2.5 pb-3"
-          :title="`双击${hotkeyPrefixLabel ? `或 ${hotkeyPrefixLabel}+P ` : ''}折叠为灵动音乐胶囊 · 滚轮调敲键音量 · 右键打开菜单`"
+          :title="`任意处拖拽（按住 Shift 禁用磁吸）· 双击${hotkeyPrefixLabel ? `或 ${hotkeyPrefixLabel}+P ` : ''}折叠为灵动胶囊 · 滚轮调敲键音量`"
           @dblclick.stop="toggleCompactMode"
           @wheel.prevent="onWheelVolume"
         >
           <!-- 左区：大号连击主指标（带心流微暖光晕） + 8 格峰值保持速率电平 + KPM / 专注磁带 -->
-          <div data-tauri-drag-region class="relative flex w-[72px] shrink-0 flex-col justify-between">
+          <div class="pointer-events-none relative flex w-[72px] shrink-0 flex-col justify-between">
             <div
               v-if="combo >= 15"
               class="pointer-events-none absolute -top-2 -left-2 h-11 w-16 rounded-full blur-md transition-opacity duration-300"
@@ -2384,7 +2875,6 @@ function vuCellClass(index: number): string {
               }"
             />
             <div
-              data-tauri-drag-region
               class="relative flex items-baseline gap-0.5 transition-transform duration-75"
               :class="bump ? '-translate-y-[1.5px]' : 'translate-y-0'"
             >
@@ -2410,8 +2900,8 @@ function vuCellClass(index: number): string {
               </span>
             </div>
 
-            <div data-tauri-drag-region class="space-y-[4px]">
-              <div data-tauri-drag-region class="flex items-center gap-[2.5px]">
+            <div class="space-y-[4px]">
+              <div class="flex items-center gap-[2.5px]">
                 <span
                   v-for="i in 8"
                   :key="i"
@@ -2420,7 +2910,6 @@ function vuCellClass(index: number): string {
                 />
               </div>
               <div
-                data-tauri-drag-region
                 class="font-tech flex items-center justify-between gap-1 text-[10px] leading-none"
                 :class="isLight ? 'text-zinc-500' : 'text-zinc-400'"
               >
@@ -2470,22 +2959,19 @@ function vuCellClass(index: number): string {
 
           <!-- 硬件蚀刻微分隔线（左遥测 | 中舞台） -->
           <span
-            data-tauri-drag-region
-            class="my-0.5 w-[1px] shrink-0"
+            class="pointer-events-none my-0.5 w-[1px] shrink-0"
             :class="isLight ? 'hw-divider-light' : 'hw-divider-dark'"
           />
 
           <!-- 中区：频谱叠景动态歌词舞台（40px）+ 悬停不挡词浮控 + 底部曲目/动效切换栏 -->
-          <div data-tauri-drag-region class="flex min-w-0 flex-1 flex-col justify-between">
+          <div class="flex min-w-0 flex-1 flex-col justify-between">
             <div
-              data-tauri-drag-region
               class="group/scope relative h-[40px] w-full overflow-hidden rounded-[9px] px-2"
               :class="isLight ? 'scope-well-field' : 'scope-well-obsidian'"
             >
               <!-- 背景律动层：开启同步歌词时自动柔化退居幕后成为实时频谱氛围背景 -->
               <div
-                data-tauri-drag-region
-                class="absolute inset-0 px-1.5 transition-opacity duration-300"
+                class="pointer-events-none absolute inset-0 px-1.5 transition-opacity duration-300"
                 :class="
                   hasLiveLyricsView
                     ? isLight
@@ -2506,8 +2992,7 @@ function vuCellClass(index: number): string {
               <!-- 前景舞台层：40px 充裕高度零裁切呈现双行动态歌词（悬停时歌词不消失，保持清晰可读！） -->
               <div
                 v-if="hasLiveLyricsView"
-                data-tauri-drag-region
-                class="relative z-[5] flex h-full w-full items-center transition-opacity duration-200"
+                class="pointer-events-none relative z-[5] flex h-full w-full items-center transition-opacity duration-200"
                 :class="mediaInfo.isPlaying ? 'opacity-100' : 'opacity-65'"
               >
                 <LyricStage
@@ -2526,15 +3011,16 @@ function vuCellClass(index: number): string {
 
               <div
                 v-if="transientOverlay"
-                class="pointer-events-none absolute top-1 left-1.5 z-20 rounded-[5px] px-1.5 py-[2px] text-[9.5px] leading-none font-medium"
+                class="pointer-events-none absolute top-1 left-1.5 z-20 flex items-center gap-1 rounded-[5px] px-1.5 py-[2px] text-[9.5px] leading-none font-medium"
                 :class="isLight ? 'bg-zinc-900/90 text-white' : 'bg-[#12141a]/90 text-zinc-50 ring-1 ring-white/15'"
               >
-                {{ transientOverlay }}
+                <Keyboard v-if="volumeHudVisible" class="h-2.5 w-2.5 shrink-0 opacity-85" />
+                <span>{{ transientOverlay }}</span>
               </div>
 
-              <!-- 悬停频谱槽右侧柔和浮现半透切歌胶囊（不盖死整行歌词！） -->
+              <!-- 悬停频谱槽右侧柔和浮现半透切歌胶囊（拖拽中自动退隐不挡视野，空白渐变处仍可拖） -->
               <div
-                v-if="mediaInfo.hasSession"
+                v-if="mediaInfo.hasSession && !isHudDragging"
                 class="pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center pr-1.5 pl-6 opacity-0 transition-opacity duration-150 group-hover/scope:pointer-events-auto group-hover/scope:opacity-100"
                 :style="{
                   background: isLight
@@ -2629,6 +3115,7 @@ function vuCellClass(index: number): string {
                     v-if="mediaInfo.coverDataUrl"
                     :src="mediaInfo.coverDataUrl"
                     alt=""
+                    draggable="false"
                     class="h-[13px] w-[13px] shrink-0 rounded-[3px] object-cover"
                   />
                   <Music2
@@ -2658,8 +3145,7 @@ function vuCellClass(index: number): string {
               </template>
               <span
                 v-else
-                data-tauri-drag-region
-                class="flex min-w-0 items-center gap-1.5 truncate"
+                class="pointer-events-none flex min-w-0 items-center gap-1.5 truncate"
                 :class="isLight ? 'text-zinc-500' : 'text-zinc-400'"
               >
                 <span
@@ -2728,8 +3214,7 @@ function vuCellClass(index: number): string {
 
           <!-- 硬件蚀刻微分隔线（中舞台 | 右控键） -->
           <span
-            data-tauri-drag-region
-            class="my-0.5 w-[1px] shrink-0"
+            class="pointer-events-none my-0.5 w-[1px] shrink-0"
             :class="isLight ? 'hw-divider-light' : 'hw-divider-dark'"
           />
 
@@ -2758,8 +3243,10 @@ function vuCellClass(index: number): string {
                       ? 'border-[#ff5500]/30 bg-[#ff5500] text-white shadow-xs hover:bg-[#f04f00]'
                       : 'border-emerald-400/25 bg-emerald-500/16 text-emerald-300 hover:bg-emerald-500/24'
               "
-              :title="`当前敲键音色：${soundFullLabel}（点击切换 / 滚轮调敲键音量 ${Math.round(volume * 100)}%）`"
-              @click.stop="cycleSoundMode"
+              :title="`当前敲键音色：${soundFullLabel}\n左键循环 · 右键直选轴体 · 中键/Shift一键静音 · 悬停滚轮调音量(${Math.round(volume * 100)}%)`"
+              @click.stop="handleSoundButtonClick"
+              @auxclick.stop="handleSoundButtonAuxClick"
+              @contextmenu.stop.prevent="toggleQuickSoundMenu"
             >
               <VolumeX v-if="soundMode === 'mute'" class="h-3.5 w-3.5 shrink-0 opacity-75" />
               <Volume2 v-else class="h-3.5 w-3.5 shrink-0" />
@@ -2835,6 +3322,59 @@ function vuCellClass(index: number): string {
             <X class="h-2.5 w-2.5" />
           </button>
 
+          <!-- 右键音色钮唤出的极速直选层（不离开机身，单点即试音切换） -->
+          <div
+            v-if="quickSoundOpen"
+            data-no-drag
+            class="absolute inset-0 z-30 flex flex-col justify-center gap-1.5 px-3 backdrop-blur-md"
+            :class="isLight ? 'bg-[#efede7]/95' : 'bg-[#13161d]/95'"
+            @click.stop="quickSoundOpen = false"
+            @dblclick.stop
+            @contextmenu.stop.prevent="quickSoundOpen = false"
+          >
+            <div class="flex items-center justify-between text-[9.5px] leading-none">
+              <span class="font-medium" :class="isLight ? 'text-zinc-600' : 'text-zinc-300'">
+                快选轴体 · 中键或 Shift 一键静音
+              </span>
+              <button
+                type="button"
+                class="rounded px-1 py-0.5 text-[9px] transition-colors"
+                :class="isLight ? 'text-zinc-500 hover:bg-black/10' : 'text-zinc-400 hover:bg-white/10'"
+                @click.stop="quickSoundOpen = false"
+              >
+                关闭
+              </button>
+            </div>
+            <div class="grid grid-cols-4 gap-1">
+              <button
+                v-for="m in availableSoundModes"
+                :key="m"
+                type="button"
+                class="tactile-btn flex h-[22px] items-center justify-center rounded-[6px] border text-[10px] font-medium transition-colors"
+                :style="
+                  soundMode === m
+                    ? {
+                        backgroundColor: panelAccent.hex,
+                        borderColor: panelAccent.hex,
+                        color: panelAccent.ink,
+                      }
+                    : undefined
+                "
+                :class="
+                  soundMode === m
+                    ? ''
+                    : isLight
+                      ? 'border-black/[0.08] bg-white/85 text-zinc-700 hover:bg-white'
+                      : 'border-white/[0.09] bg-white/[0.06] text-zinc-200 hover:bg-white/[0.12]'
+                "
+                :title="SOUND_META[m].full"
+                @click.stop="pickQuickSoundMode(m)"
+              >
+                {{ SOUND_META[m].short }}
+              </button>
+            </div>
+          </div>
+
           <!-- 底部贴边全宽衰减 / 敲键音量 / 歌曲播放进度细轨（支持动态封面色平滑过渡） -->
           <div
             class="pointer-events-none absolute right-3.5 bottom-[3px] left-3.5 h-[2.5px] overflow-hidden rounded-full"
@@ -2856,6 +3396,7 @@ function vuCellClass(index: number): string {
           ref="statsPanelRef"
           :today="todayRecord"
           :week="weekStats"
+          :lifetime="lifetimeSummary"
           :theme="theme"
           :theme-pref="themePref"
           :click-through-dim="clickThroughDim"
@@ -2901,10 +3442,14 @@ function vuCellClass(index: number): string {
           :focus-tape-running="focusTapeRunning"
           :focus-tape-paused="focusTapePaused"
           :focus-tape-remaining="focusTapeRemaining"
+          :focus-tape-break-offer="focusTapeBreakOffer"
+          :focus-break-running="focusBreakRunning"
+          :focus-break-remaining="focusBreakRemaining"
           :sound-mode="soundMode"
           :current-chord="currentChord"
           :key-up-sound="keyUpSound"
           :spatial-sound="spatialSound"
+          :music-ducking="musicDucking"
           :custom-pack="customPack"
           @close="toggleStatsDrawer"
           @reset-today="resetTodayData"
@@ -2922,6 +3467,7 @@ function vuCellClass(index: number): string {
           @update:smart-anti-clash="updateSmartAntiClash"
           @update:key-up-sound="updateKeyUpSound"
           @update:spatial-sound="updateSpatialSound"
+          @update:music-ducking="updateMusicDucking"
           @import-sound-pack="handleImportSoundPack"
           @clear-sound-pack="handleClearSoundPack"
           @select-custom-pack="selectCustomPack"
@@ -2943,12 +3489,16 @@ function vuCellClass(index: number): string {
           @cycle-focus-tape-mins="cycleFocusTapeMins"
           @toggle-focus-tape="toggleFocusTape"
           @toggle-focus-tape-pause="toggleFocusTapePause"
+          @toggle-focus-break="toggleFocusBreak"
+          @cycle-media-session="cycleMediaSession"
+          @lyric-sheet-opened="triggerContextualHint('lyricsheet', '点句跳唱 · 按空格键快速对拍当前句', 4000)"
           @cycle-flow-goal="cycleFlowGoal"
           @select-jazz-mode="selectJazzMode"
           @media-prev="handleMediaPrev"
           @media-play-pause="handleMediaPlayPause"
           @media-next="handleMediaNext"
           @media-seek="handleMediaSeek"
+          @open-settings-window="openSettingsWindow"
         />
       </template>
     </div>

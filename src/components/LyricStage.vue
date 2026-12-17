@@ -341,7 +341,12 @@ function tickSmooth(nowTs: number) {
     return;
   }
 
-  // 满帧原生刷新率驱动（零人为 30fps 掉帧卡顿，对标 Apple Music 丝滑度）
+  // 高刷屏（120Hz/144Hz/165Hz）60fps 节能封顶：避免每帧重复光栅化 mask-image 渐变遮罩
+  if (lastFrameTs > 0 && nowTs - lastFrameTs < 15.2) {
+    rafId = requestAnimationFrame(tickSmooth);
+    return;
+  }
+
   const dtSec = lastFrameTs > 0 ? Math.min(0.1, Math.max(0.001, (nowTs - lastFrameTs) / 1000)) : 0.016;
   lastFrameTs = nowTs;
 
@@ -508,7 +513,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div
-    class="lyric-stage font-lyric relative flex h-full w-full flex-col justify-center overflow-hidden"
+    class="lyric-stage font-lyric pointer-events-none relative flex h-full w-full flex-col justify-center overflow-hidden"
     :class="[
       `lyric-mode-${styleMode}`,
       light ? 'lyric-theme-light' : 'lyric-theme-dark',
@@ -518,8 +523,8 @@ onBeforeUnmount(() => {
   >
     <!-- 1. 前奏 / 长间奏蓄力倒计时呼吸态 -->
     <template v-if="snap.isInterlude">
-      <div class="flex items-center justify-between gap-1.5" :class="trackHeightClass" data-tauri-drag-region>
-        <div class="flex min-w-0 flex-1 items-center gap-1.5" data-tauri-drag-region>
+      <div class="flex items-center justify-between gap-1.5" :class="trackHeightClass">
+        <div class="flex min-w-0 flex-1 items-center gap-1.5">
           <span
             class="flex shrink-0 items-center transition-all duration-300"
             :class="interludeImminent ? 'gap-[1.5px] scale-110' : 'gap-[3px]'"
@@ -536,7 +541,6 @@ onBeforeUnmount(() => {
             />
           </span>
           <span
-            data-tauri-drag-region
             class="truncate"
             :class="[
               sizeKind === 'panel' ? 'text-[10.5px] font-semibold' : 'text-[11.5px] font-semibold',
@@ -548,7 +552,6 @@ onBeforeUnmount(() => {
         </div>
         <span
           v-if="interludeCountdownSecs > 0"
-          data-tauri-drag-region
           class="font-tech shrink-0 rounded-[4px] px-1 py-[1px] text-[8.5px] leading-none font-semibold"
           :style="{
             color: accentHex,
@@ -561,7 +564,6 @@ onBeforeUnmount(() => {
 
       <div
         v-if="snap.next"
-        data-tauri-drag-region
         class="truncate transition-opacity duration-300"
         :class="[
           subTrackHeightClass,
@@ -583,7 +585,6 @@ onBeforeUnmount(() => {
     <template v-else>
       <div
         ref="trackRef"
-        data-tauri-drag-region
         class="relative w-full overflow-hidden whitespace-nowrap"
         :class="trackHeightClass"
         :style="
@@ -600,12 +601,10 @@ onBeforeUnmount(() => {
         <Transition :name="transitionName" @enter="measureOverflow">
           <div
             :key="lineKey"
-            data-tauri-drag-region
             class="lyric-slot absolute top-0 left-0 w-full whitespace-nowrap"
           >
             <div
               ref="activeLineRef"
-              data-tauri-drag-region
               class="lyric-active-line inline-flex items-center whitespace-nowrap will-change-transform"
               :class="[
                 mainTextClass,
@@ -681,14 +680,12 @@ onBeforeUnmount(() => {
       <!-- 副行：双语译文（高可读暖对比）与下句预告（轻盈微箭标）清晰区分视觉层级 -->
       <div
         v-if="subLineText"
-        data-tauri-drag-region
         class="relative w-full overflow-hidden whitespace-nowrap"
         :class="subTrackHeightClass"
       >
         <Transition name="lyric-sub-rise">
           <div
             :key="subLineKey"
-            data-tauri-drag-region
             class="absolute inset-x-0 top-0 flex items-center truncate"
             :class="[
               subTextClass,

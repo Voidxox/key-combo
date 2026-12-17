@@ -21,6 +21,8 @@ export interface TrackStat {
   title: string;
   artist: string;
   keys: number;
+  backspaces?: number;
+  flowSeconds?: number;
   bestCombo: number;
   peakKpm: number;
   seconds: number;
@@ -51,6 +53,15 @@ export interface DaySummary {
 
 export interface RankedTrack extends TrackStat {
   avgKpm: number;
+  smoothnessPct: number;
+}
+
+export interface LifetimeSummary {
+  totalKeys: number;
+  totalFlowSeconds: number;
+  bestCombo: number;
+  totalTapes: number;
+  activeDays: number;
 }
 
 export function createEmptyRecord(): DailyRecord {
@@ -160,7 +171,7 @@ export function recordTrackKeystroke(
   currentKpm: number
 ) {
   const t = title.trim();
-  if (!t || kind === "backspace") return;
+  if (!t) return;
   const a = artist.trim();
   const key = `${t}||${a}`;
   const slot =
@@ -169,16 +180,27 @@ export function recordTrackKeystroke(
       title: t,
       artist: a,
       keys: 0,
+      backspaces: 0,
+      flowSeconds: 0,
       bestCombo: 0,
       peakKpm: 0,
       seconds: 0,
     });
+  if (kind === "backspace") {
+    slot.backspaces = (slot.backspaces ?? 0) + 1;
+    return;
+  }
   slot.keys += 1;
   if (currentCombo > slot.bestCombo) slot.bestCombo = currentCombo;
   if (currentKpm > slot.peakKpm) slot.peakKpm = currentKpm;
 }
 
-export function recordTrackSecond(rec: DailyRecord, title: string, artist: string) {
+export function recordTrackSecond(
+  rec: DailyRecord,
+  title: string,
+  artist: string,
+  inFlow = false
+) {
   const t = title.trim();
   if (!t) return;
   const a = artist.trim();
@@ -189,22 +211,92 @@ export function recordTrackSecond(rec: DailyRecord, title: string, artist: strin
       title: t,
       artist: a,
       keys: 0,
+      backspaces: 0,
+      flowSeconds: 0,
       bestCombo: 0,
       peakKpm: 0,
       seconds: 0,
     });
   slot.seconds += 1;
+  if (inFlow) {
+    slot.flowSeconds = (slot.flowSeconds ?? 0) + 1;
+  }
 }
 
 export function getTopCodingTracks(rec: DailyRecord, limit = 3): RankedTrack[] {
+  const scoreTrack = (t: TrackStat): number => {
+    const bs = t.backspaces ?? 0;
+    const smooth = t.keys / Math.max(1, t.keys + bs);
+    const flowBonus = (t.flowSeconds ?? 0) * 2.5;
+    return (t.keys + flowBonus) * (0.7 + 0.3 * smooth);
+  };
   return Object.values(rec.tracks)
     .filter((t) => t.keys >= 5)
-    .sort((a, b) => b.keys - a.keys || b.bestCombo - a.bestCombo)
+    .sort((a, b) => scoreTrack(b) - scoreTrack(a) || b.bestCombo - a.bestCombo)
     .slice(0, limit)
-    .map((t) => ({
-      ...t,
-      avgKpm: t.seconds >= 10 ? Math.round((t.keys / t.seconds) * 60) : t.peakKpm,
-    }));
+    .map((t) => {
+      const bs = t.backspaces ?? 0;
+      const smoothnessPct = Math.round((t.keys / Math.max(1, t.keys + bs)) * 100);
+      return {
+        ...t,
+        avgKpm: t.seconds >= 10 ? Math.round((t.keys / t.seconds) * 60) : t.peakKpm,
+        smoothnessPct,
+      };
+    });
+}
+
+/** 启动/跨日/导入备份时执行一次，聚合除今日外的历史生涯基准（避免展开抽屉 O(N) 重复扫描 localStorage） */
+export function computePastLifetimeBase(todayKey: string): LifetimeSummary {
+  let totalKeys = 0;
+  let totalFlowSeconds = 0;
+  let bestCombo = 0;
+  let totalTapes = 0;
+  let activeDays = 0;
+
+  try {
+    const dayKeyRe = /^keycombo:\d{4}-\d{1,2}-\d{1,2}$/;
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || k === todayKey || !dayKeyRe.test(k)) continue;
+      const rec = loadDailyRecord(k);
+      if (rec.total > 0 || rec.flowSeconds > 0 || rec.completedTapes > 0) {
+        totalKeys += rec.total;
+        totalFlowSeconds += rec.flowSeconds;
+        if (rec.best > bestCombo) bestCombo = rec.best;
+        totalTapes += rec.completedTapes;
+        activeDays += 1;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  return {
+    totalKeys,
+    totalFlowSeconds,
+    bestCombo,
+    totalTapes,
+    activeDays,
+  };
+}
+
+/** O(1) 实时合并历史基准与今日记录，零存储扫描 */
+export function mergeLifetimeSummary(
+  pastBase: LifetimeSummary,
+  todayRec: DailyRecord
+): LifetimeSummary {
+  const todayActive = todayRec.total > 0 || todayRec.flowSeconds > 0 || todayRec.completedTapes > 0;
+  return {
+    totalKeys: pastBase.totalKeys + todayRec.total,
+    totalFlowSeconds: pastBase.totalFlowSeconds + todayRec.flowSeconds,
+    bestCombo: Math.max(pastBase.bestCombo, todayRec.best),
+    totalTapes: pastBase.totalTapes + todayRec.completedTapes,
+    activeDays: pastBase.activeDays + (todayActive ? 1 : 0),
+  };
+}
+
+export function computeLifetimeSummary(todayKey: string, todayRec: DailyRecord): LifetimeSummary {
+  return mergeLifetimeSummary(computePastLifetimeBase(todayKey), todayRec);
 }
 
 export function computeCodingFocusPct(rec: DailyRecord): number {

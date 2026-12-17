@@ -184,6 +184,13 @@ function saveCacheToStorage(key: string, result: LyricLookupResult) {
 async function convertToSimplified(rawText: string): Promise<string> {
   if (!rawText || !/[\u4e00-\u9fff]/.test(rawText)) return rawText;
   try {
+    if (localStorage.getItem("keycombo:simplifyTraditionalLyrics") === "0") {
+      return rawText;
+    }
+  } catch {
+    // ignore
+  }
+  try {
     return await invoke<string>("to_simplified_chinese", { text: rawText });
   } catch {
     return rawText;

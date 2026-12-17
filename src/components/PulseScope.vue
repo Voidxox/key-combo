@@ -130,6 +130,12 @@ function draw(nowTs: number) {
   rafId = 0;
   if (document.hidden) return;
 
+  // 高刷屏（120Hz/144Hz/165Hz）60fps 节能封顶：保持丝滑观感同时降低 60%+ GPU/Canvas 重绘功耗
+  if (lastDrawTs > 0 && nowTs - lastDrawTs < 15.2) {
+    scheduleFrame();
+    return;
+  }
+
   const canvas = canvasRef.value;
   if (!canvas) return;
 
@@ -478,5 +484,5 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <canvas ref="canvasRef" class="block h-full w-full" />
+  <canvas ref="canvasRef" class="pointer-events-none block h-full w-full" />
 </template>

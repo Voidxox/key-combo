@@ -41,6 +41,7 @@ import {
   type AppCategory,
   type DailyRecord,
   type DaySummary,
+  type LifetimeSummary,
 } from "../utils/statsStore";
 import { exportDailyShareCard } from "../utils/shareCard";
 import type { LyricQuoteStyle } from "../utils/lyricQuoteCard";
@@ -69,6 +70,7 @@ type HotkeyMode = "ctrl_alt" | "ctrl_shift_alt" | "off";
 const props = defineProps<{
   today: DailyRecord;
   week: DaySummary[];
+  lifetime: LifetimeSummary;
   theme: ChassisTheme;
   themePref: ThemePref;
   hotkeyMode: HotkeyMode;
@@ -114,10 +116,14 @@ const props = defineProps<{
   focusTapeRunning: boolean;
   focusTapePaused: boolean;
   focusTapeRemaining: number;
+  focusTapeBreakOffer: boolean;
+  focusBreakRunning: boolean;
+  focusBreakRemaining: number;
   soundMode: SoundMode;
   currentChord: string;
   keyUpSound: boolean;
   spatialSound: boolean;
+  musicDucking: boolean;
   customPack: SoundPackSummary | null;
 }>();
 
@@ -139,6 +145,7 @@ const emit = defineEmits<{
   "update:smartAntiClash": [value: boolean];
   "update:keyUpSound": [value: boolean];
   "update:spatialSound": [value: boolean];
+  "update:musicDucking": [value: boolean];
   importSoundPack: [files: FileList | File[]];
   clearSoundPack: [];
   selectCustomPack: [];
@@ -160,12 +167,16 @@ const emit = defineEmits<{
   cycleFocusTapeMins: [];
   toggleFocusTape: [];
   toggleFocusTapePause: [];
+  toggleFocusBreak: [];
+  cycleMediaSession: [];
+  lyricSheetOpened: [];
   cycleFlowGoal: [];
   selectJazzMode: [];
   mediaPrev: [];
   mediaPlayPause: [];
   mediaNext: [];
   mediaSeek: [positionSecs: number];
+  openSettingsWindow: [];
 }>();
 
 const activeTab = ref<PanelTab>("music");
@@ -285,13 +296,25 @@ function handleEscape(): boolean {
   return false;
 }
 
-defineExpose({ handleEscape });
+function handleSpaceSync(): boolean {
+  if (!lyricSheetOpen.value || !props.hasSyncedLyrics || manualSearchOpen.value || quotePickerOpen.value) {
+    return false;
+  }
+  const idx = props.lyricSnap.index >= 0 ? props.lyricSnap.index : 0;
+  const line = props.lyricLines[idx];
+  if (!line) return false;
+  emit("syncLyricToLine", line.time, calibrationScope.value);
+  return true;
+}
+
+defineExpose({ handleEscape, handleSpaceSync });
 
 function openLyricSheet() {
   lyricSheetOpen.value = true;
   candidatePickerOpen.value = false;
   quotePickerOpen.value = false;
   selectedQuoteIndices.value = [];
+  emit("lyricSheetOpened");
   void nextTick(() => scrollActiveLyricIntoView("auto"));
 }
 
@@ -674,12 +697,13 @@ onBeforeUnmount(() => {
 <template>
   <!-- 一体化可展开精密 4-Tab 抽屉（匹配 388×384 机身，剩余 ~286px 充裕高度） -->
   <div
-    class="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden border-t px-3.5 py-2.5"
+    data-no-drag
+    class="relative z-10 flex min-h-0 flex-1 cursor-default flex-col overflow-hidden border-t px-3.5 py-2.5"
     :class="isLight ? 'border-black/[0.08] bg-black/[0.02]' : 'border-white/[0.08] bg-black/[0.22]'"
     @dblclick.stop
   >
-    <!-- 顶栏：4-Tab 分段导航 + 节律卡导出 + 收起 -->
-    <div class="flex h-[24px] shrink-0 items-center justify-between">
+    <!-- 顶栏：4-Tab 分段导航 + 节律卡导出 + 收起（空隙支持直接拖拽整个抽屉） -->
+    <div data-drag-allow class="flex h-[24px] shrink-0 cursor-grab items-center justify-between active:cursor-grabbing">
       <div
         class="flex items-center rounded-[7px] p-[2px]"
         :class="isLight ? 'bg-black/[0.06]' : 'bg-white/[0.06]'"
@@ -810,9 +834,10 @@ onBeforeUnmount(() => {
                     (spectrumActive ? "检测到系统音频播放" : "未检测到媒体播放")
                   }}
                 </span>
-                <span
+                <button
                   v-if="mediaInfo.sourceApp"
-                  class="shrink-0 rounded px-1 py-[1px] text-[8.5px] leading-none font-medium"
+                  type="button"
+                  class="tactile-btn shrink-0 rounded px-1 py-[1px] text-[8.5px] leading-none font-medium transition-opacity hover:opacity-80"
                   :class="
                     mediaInfo.sourceApp === 'Apple Music'
                       ? 'bg-rose-500/15 text-rose-500'
@@ -820,9 +845,11 @@ onBeforeUnmount(() => {
                         ? 'bg-black/[0.06] text-zinc-600'
                         : 'bg-white/[0.09] text-zinc-300'
                   "
+                  title="点击切换活跃播放器会话（多播放器共存时可手动锁定）"
+                  @click.stop="emit('cycleMediaSession')"
                 >
-                  {{ mediaInfo.sourceApp }}
-                </span>
+                  {{ mediaInfo.sourceApp }} ⇄
+                </button>
               </div>
               <div class="mt-0.5 truncate text-[9.5px] leading-tight text-zinc-500">
                 {{
@@ -1829,21 +1856,46 @@ onBeforeUnmount(() => {
             type="button"
             class="font-tech text-[9.5px] font-medium transition-colors"
             :class="
-              focusTapeRunning
-                ? focusTapePaused
-                  ? 'text-amber-500'
-                  : 'text-rose-500'
-                : isLight
-                  ? 'text-zinc-700 hover:text-zinc-950'
-                  : 'text-zinc-300 hover:text-white'
+              focusBreakRunning
+                ? 'text-emerald-500'
+                : focusTapeRunning
+                  ? focusTapePaused
+                    ? 'text-amber-500'
+                    : 'text-rose-500'
+                  : isLight
+                    ? 'text-zinc-700 hover:text-zinc-950'
+                    : 'text-zinc-300 hover:text-white'
             "
-            title="点击切换专注磁带时长（15 / 25 / 45 / 60m）"
+            :title="
+              focusBreakRunning
+                ? '5 分钟休整进行中'
+                : '点击切换专注磁带时长（15 / 25 / 45 / 60m）'
+            "
             @click.stop="emit('cycleFocusTapeMins')"
           >
-            磁带 {{ focusTapeRunning ? formatTrackTime(focusTapeRemaining) : `${focusTapeMins}m` }}
+            {{
+              focusBreakRunning
+                ? `休整 ${formatTrackTime(focusBreakRemaining)}`
+                : `磁带 ${focusTapeRunning ? formatTrackTime(focusTapeRemaining) : `${focusTapeMins}m`}`
+            }}
           </button>
 
           <div class="flex items-center gap-1">
+            <button
+              v-if="focusBreakRunning || focusTapeBreakOffer"
+              type="button"
+              class="tactile-btn font-tech flex items-center gap-0.5 rounded-[5px] px-1.5 py-[2.5px] text-[8.5px] font-semibold"
+              :class="
+                focusBreakRunning
+                  ? 'bg-emerald-500/20 text-emerald-400'
+                  : 'bg-emerald-500 text-zinc-950 hover:bg-emerald-400'
+              "
+              :title="focusBreakRunning ? '结束休整' : '开启 5 分钟 Side-B 休整倒计时'"
+              @click.stop="emit('toggleFocusBreak')"
+            >
+              <span>{{ focusBreakRunning ? "结束" : "歇5m" }}</span>
+            </button>
+
             <button
               v-if="focusTapeRunning"
               type="button"
@@ -2357,18 +2409,18 @@ onBeforeUnmount(() => {
               v-if="topCodingTrack"
               class="truncate text-[10px] font-medium"
               :class="isLight ? 'text-zinc-800' : 'text-zinc-200'"
-              :title="`今日提速神曲：${topCodingTrack.title}${topCodingTrack.artist ? ' - ' + topCodingTrack.artist : ''}`"
+              :title="`今日心流神曲：${topCodingTrack.title}${topCodingTrack.artist ? ' - ' + topCodingTrack.artist : ''} · 顺滑度 ${topCodingTrack.smoothnessPct}%`"
             >
-              提速神曲 · 《{{ topCodingTrack.title }}》
+              心流神曲 · 《{{ topCodingTrack.title }}》
             </span>
             <span v-else class="truncate text-[9.5px] text-zinc-500">
-              放歌写代码自动解锁今日「提速神曲榜」
+              放歌写代码自动解锁今日「心流神曲榜」
             </span>
           </div>
 
           <div v-if="topCodingTrack" class="flex shrink-0 items-center gap-1.5">
             <span class="font-tech text-[9.5px] text-zinc-500">
-              <b class="font-semibold" :style="{ color: accentHex }">×{{ topCodingTrack.bestCombo }}</b>
+              <b class="font-semibold" :style="{ color: accentHex }">顺{{ topCodingTrack.smoothnessPct }}%</b>
               <span class="mx-1 opacity-40">·</span>
               <span>{{ formatShortCount(topCodingTrack.keys) }}</span>
             </span>
@@ -2413,7 +2465,7 @@ onBeforeUnmount(() => {
               </span>
             </div>
             <span class="font-tech shrink-0 text-[8.5px] text-zinc-500">
-              ×{{ trk.bestCombo }} · {{ formatShortCount(trk.keys) }} · {{ trk.avgKpm }}kpm
+              顺{{ trk.smoothnessPct }}% · ×{{ trk.bestCombo }} · {{ formatShortCount(trk.keys) }}
             </span>
           </div>
         </div>
@@ -2475,11 +2527,20 @@ onBeforeUnmount(() => {
           <span>换行 {{ today.kinds.enter }}</span>
           <span>退格 {{ kindShare.backPct }}%</span>
         </div>
+        <div
+          class="font-tech flex items-center justify-between border-t pt-1 text-[8.5px] leading-none text-zinc-500"
+          :class="isLight ? 'border-black/[0.06]' : 'border-white/[0.06]'"
+        >
+          <span>生涯累计 · {{ lifetime.activeDays }}天</span>
+          <span>
+            {{ formatShortCount(lifetime.totalKeys) }} 键 · 心流 {{ formatFlowDuration(lifetime.totalFlowSeconds) }} · 峰值 ×{{ lifetime.bestCombo }}
+          </span>
+        </div>
       </div>
     </div>
 
     <!-- TAB 3: 设置 -->
-    <div v-else class="flex min-h-0 flex-1 flex-col justify-between pt-1.5">
+    <div v-else class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pt-1.5 pr-0.5">
       <!-- 隐藏文件夹选择器：支持一键导入 Mechvibes 音效包文件夹（config.json + .ogg/.wav/.mp3） -->
       <input
         ref="packInputRef"
@@ -2694,28 +2755,13 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          class="flex h-[23px] items-center justify-between gap-1 rounded-[7px] px-2.5"
+          class="flex h-[23px] items-center justify-between rounded-[7px] px-2.5"
           :class="isLight ? 'bg-white/75' : 'bg-white/[0.035]'"
+          title="随 Windows 登录自动启动 KeyCombo"
         >
-          <div class="flex min-w-0 items-center gap-1">
-            <span class="whitespace-nowrap text-[9.5px]" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">
-              自启
-            </span>
-            <span class="text-[8.5px] text-zinc-500">·</span>
-            <button
-              type="button"
-              class="font-tech shrink-0 rounded-[4px] border px-1.5 py-[1px] text-[8.5px] leading-none font-semibold transition-colors"
-              :class="
-                isLight
-                  ? 'border-black/[0.10] bg-white text-zinc-800 hover:bg-zinc-50'
-                  : 'border-white/12 bg-white/[0.08] text-zinc-100 hover:bg-white/[0.16]'
-              "
-              title="点击切换每日心流目标时长（30 / 60 / 90 / 120m）"
-              @click.stop="emit('cycleFlowGoal')"
-            >
-              目标{{ flowGoalMins }}m
-            </button>
-          </div>
+          <span class="whitespace-nowrap text-[9.5px]" :class="isLight ? 'text-zinc-800' : 'text-zinc-200'">
+            开机自启
+          </span>
           <button
             type="button"
             role="switch"
@@ -2729,6 +2775,34 @@ onBeforeUnmount(() => {
               class="absolute top-[2px] left-[2px] h-[11px] w-[11px] rounded-full bg-white shadow-xs transition-transform"
               :class="autostart ? 'translate-x-[13px]' : 'translate-x-0'"
             />
+          </button>
+        </div>
+
+        <div
+          class="col-span-2 flex h-[25px] items-center justify-between gap-2 rounded-[7px] border px-2.5"
+          :style="{ borderColor: `${accentHex}38`, backgroundColor: isLight ? `${accentHex}0d` : `${accentHex}14` }"
+        >
+          <button
+            type="button"
+            class="font-tech shrink-0 rounded-[4px] border px-1.5 py-[2px] text-[8.5px] leading-none font-semibold transition-colors"
+            :class="
+              isLight
+                ? 'border-black/[0.10] bg-white text-zinc-800 hover:bg-zinc-50'
+                : 'border-white/12 bg-white/[0.08] text-zinc-100 hover:bg-white/[0.16]'
+            "
+            title="点击切换每日心流目标时长（30 / 60 / 90 / 120m）"
+            @click.stop="emit('cycleFlowGoal')"
+          >
+            心流目标 {{ flowGoalMins }}m
+          </button>
+          <button
+            type="button"
+            class="tactile-btn flex flex-1 items-center justify-end gap-1 text-[9.5px] font-semibold transition-opacity hover:opacity-85"
+            :style="{ color: accentHex }"
+            title="打开独立完整设置窗：一键场景预设 / 空气浮层 / 光标避让 / 编程白名单 / JSON 备份"
+            @click.stop="emit('openSettingsWindow')"
+          >
+            <span>完整设置 · 场景 / 白名单 / 备份 →</span>
           </button>
         </div>
 
@@ -2785,6 +2859,22 @@ onBeforeUnmount(() => {
               @click.stop="emit('update:spatialSound', !spatialSound)"
             >
               声像
+            </button>
+            <button
+              type="button"
+              class="tactile-btn rounded-[4px] px-1.5 py-[1.5px] text-[8.5px] leading-none font-medium transition-colors"
+              :style="musicDucking ? { backgroundColor: accentHex, color: accentInk } : undefined"
+              :class="
+                musicDucking
+                  ? ''
+                  : isLight
+                    ? 'bg-black/[0.06] text-zinc-500 hover:text-zinc-800'
+                    : 'bg-white/[0.07] text-zinc-400 hover:text-zinc-200'
+              "
+              title="放歌时敲键音量自动柔和退让 -2.8dB，暂停后平滑恢复"
+              @click.stop="emit('update:musicDucking', !musicDucking)"
+            >
+              柔退
             </button>
           </div>
 

@@ -23,6 +23,7 @@ export type SoundMode =
   | "mute";
 export type KeyKind = "char" | "enter" | "space" | "backspace";
 export type AmbienceMode = "off" | "rain" | "vinyl" | "lofi";
+export type HardwareEarcon = "lock" | "unlock" | "mute" | "unmute" | "tape_done" | "mode_switch";
 
 export function isBuiltinSamplePreset(mode: SoundMode): mode is BuiltinSamplePresetId {
   return mode === "thock" || mode === "topre" || mode === "panda" || mode === "creamy";
@@ -75,17 +76,27 @@ class KeyAudioEngine {
   /** 8 槽有机微观差异冲激样本池（非重复 Round-Robin，彻底消除机关枪重复感） */
   private impulsePool: AudioBuffer[] = [];
   private pinkNoiseBuffer: AudioBuffer | null = null;
-  /** 共享工作室总线：柔和去刺高频架 + 48ms 立体声近场桌面反射混响 + 柔压缩限幅 */
+  /** 共享工作室总线：音乐联动 Ducking + 自适应护耳高架 + 48ms 立体声近场桌面反射混响 + 柔压缩限幅 */
   private keyBusInput: GainNode | null = null;
+  private musicDuckGain: GainNode | null = null;
+  private deHarshFilter: BiquadFilterNode | null = null;
   private panBusPool: StereoPannerNode[] = [];
   private lastPlayMs = 0;
   private lastRrIdx = -1;
   private lastSampleDownIdx = -1;
   private lastSampleUpIdx = -1;
 
-  // 拟真物理特性开关
+  // 拟真物理特性与声学智能开关
   private keyUpEnabled = true;
   private spatialEnabled = true;
+  private musicDuckEnabled = true;
+  private musicActive = false;
+  private fatigueGuardEnabled = true;
+  private highBurstSinceMs = 0;
+  private fatigueActive = false;
+  private breathingAmbienceEnabled = true;
+  private typingActiveForAmbience = false;
+  private ambienceBreathTimer: number | null = null;
 
   // 内置 4 套 MIT 开源真实机械键盘录音精灵（按需懒加载 + 零重复解码缓存）
   private builtinPacks = new Map<BuiltinSamplePresetId, DecodedSoundPack>();
@@ -106,6 +117,7 @@ class KeyAudioEngine {
   private ambienceSource: AudioBufferSourceNode | null = null;
   private ambienceTimer: number | null = null;
   private idleSuspendTimer: number | null = null;
+  private lastSuspendScheduleMs = 0;
   private lofiStep = 0;
   private deviceChangeListener: (() => void) | null = null;
 
@@ -115,6 +127,102 @@ class KeyAudioEngine {
 
   public setSpatialEnabled(enabled: boolean) {
     this.spatialEnabled = enabled;
+  }
+
+  public setMusicDuckEnabled(enabled: boolean) {
+    this.musicDuckEnabled = enabled;
+    this.syncMusicDuckGain();
+  }
+
+  public setMusicActive(active: boolean) {
+    if (this.musicActive === active) return;
+    this.musicActive = active;
+    this.syncMusicDuckGain();
+  }
+
+  public setFatigueGuardEnabled(enabled: boolean) {
+    this.fatigueGuardEnabled = enabled;
+    if (!enabled) {
+      this.highBurstSinceMs = 0;
+      this.setFatigueSoftened(false);
+    }
+  }
+
+  public setBreathingAmbienceEnabled(enabled: boolean) {
+    this.breathingAmbienceEnabled = enabled;
+    if (!enabled) {
+      this.typingActiveForAmbience = false;
+      if (this.ambienceBreathTimer !== null) {
+        window.clearTimeout(this.ambienceBreathTimer);
+        this.ambienceBreathTimer = null;
+      }
+    }
+    this.syncAmbienceTargetGain(0.25);
+  }
+
+  /** 根据实时 KPM 动态柔化 6.2kHz 以上高频毛刺，保护长时间高速码字的听觉舒适度 */
+  public updateTypingKpm(kpm: number) {
+    if (!this.fatigueGuardEnabled) return;
+    const now = performance.now();
+    if (kpm >= 220) {
+      if (this.highBurstSinceMs === 0) {
+        this.highBurstSinceMs = now;
+      } else if (!this.fatigueActive && now - this.highBurstSinceMs >= 2400) {
+        this.setFatigueSoftened(true);
+      }
+    } else if (kpm < 165) {
+      this.highBurstSinceMs = 0;
+      if (this.fatigueActive) {
+        this.setFatigueSoftened(false);
+      }
+    }
+  }
+
+  private syncMusicDuckGain() {
+    if (!this.ctx || !this.musicDuckGain) return;
+    const shouldDuck = this.musicDuckEnabled && this.musicActive;
+    const target = shouldDuck ? 0.72 : 1.0;
+    const tau = shouldDuck ? 0.08 : 0.2;
+    this.musicDuckGain.gain.setTargetAtTime(target, this.ctx.currentTime, tau);
+  }
+
+  private setFatigueSoftened(active: boolean) {
+    if (this.fatigueActive === active) return;
+    this.fatigueActive = active;
+    if (!this.ctx || !this.deHarshFilter) return;
+    const targetDb = active ? -5.8 : -3.2;
+    this.deHarshFilter.gain.setTargetAtTime(targetDb, this.ctx.currentTime, active ? 0.35 : 0.45);
+  }
+
+  private syncAmbienceTargetGain(tau = 0.22) {
+    if (!this.ctx || !this.ambienceMasterGain || this.ambienceMode === "off") return;
+    const shouldDuckForTyping =
+      this.breathingAmbienceEnabled &&
+      this.typingActiveForAmbience &&
+      (this.ambienceMode === "rain" || this.ambienceMode === "vinyl");
+    const target = shouldDuckForTyping ? this.ambienceVol * 0.7 : this.ambienceVol;
+    this.ambienceMasterGain.gain.setTargetAtTime(target, this.ctx.currentTime, tau);
+  }
+
+  private notifyKeystrokeForAmbience() {
+    if (
+      !this.breathingAmbienceEnabled ||
+      (this.ambienceMode !== "rain" && this.ambienceMode !== "vinyl")
+    ) {
+      return;
+    }
+    if (!this.typingActiveForAmbience) {
+      this.typingActiveForAmbience = true;
+      this.syncAmbienceTargetGain(0.18);
+    }
+    if (this.ambienceBreathTimer !== null) {
+      window.clearTimeout(this.ambienceBreathTimer);
+    }
+    this.ambienceBreathTimer = window.setTimeout(() => {
+      this.ambienceBreathTimer = null;
+      this.typingActiveForAmbience = false;
+      this.syncAmbienceTargetGain(0.65);
+    }, 3500);
   }
 
   public getPackSummary(): SoundPackSummary | null {
@@ -237,14 +345,21 @@ class KeyAudioEngine {
     await this.packDecodePromise;
   }
 
-  private scheduleIdleSuspend() {
+  private scheduleIdleSuspend(force = false) {
+    if (this.ambienceMode !== "off") return;
+    const now = performance.now();
+    // 高频打字节流：1.5s 内已有待执行休眠定时器时不重复 clearTimeout/setTimeout
+    if (!force && this.idleSuspendTimer !== null && now - this.lastSuspendScheduleMs < 1500) {
+      return;
+    }
+    this.lastSuspendScheduleMs = now;
     if (this.idleSuspendTimer !== null) {
       window.clearTimeout(this.idleSuspendTimer);
       this.idleSuspendTimer = null;
     }
-    if (this.ambienceMode !== "off") return;
     this.idleSuspendTimer = window.setTimeout(() => {
       this.idleSuspendTimer = null;
+      this.lastSuspendScheduleMs = 0;
       if (this.ambienceMode === "off" && this.ctx && this.ctx.state === "running") {
         void this.ctx.suspend();
       }
@@ -338,11 +453,15 @@ class KeyAudioEngine {
       const ctx = this.ctx;
       const input = ctx.createGain();
 
-      // 1. 护耳柔化高架均衡（微压 6.2kHz 以上尖刺毛刺，保留柔和木质/PBT 细节）
+      // 0. 音乐联动 Ducking 增益节点（放歌时敲键柔退 ~2.8dB，暂停后平滑回归）
+      const duckGain = ctx.createGain();
+      duckGain.gain.setValueAtTime(this.musicDuckEnabled && this.musicActive ? 0.72 : 1.0, ctx.currentTime);
+
+      // 1. 自适应护耳柔化高架均衡（基础微压 6.2kHz 以上尖刺毛刺；高速连敲时平滑加柔至 -5.8dB）
       const deHarsh = ctx.createBiquadFilter();
       deHarsh.type = "highshelf";
       deHarsh.frequency.setValueAtTime(6200, ctx.currentTime);
-      deHarsh.gain.setValueAtTime(-3.2, ctx.currentTime);
+      deHarsh.gain.setValueAtTime(this.fatigueActive ? -5.8 : -3.2, ctx.currentTime);
 
       // 2. 工作室柔压缩限幅总线（400 KPM 连击叠音丝滑融合绝不削波炸耳）
       const comp = ctx.createDynamicsCompressor();
@@ -361,7 +480,8 @@ class KeyAudioEngine {
       const wetGain = ctx.createGain();
       wetGain.gain.setValueAtTime(0.16, ctx.currentTime);
 
-      input.connect(deHarsh);
+      input.connect(duckGain);
+      duckGain.connect(deHarsh);
       deHarsh.connect(dryGain);
       deHarsh.connect(convolver);
       convolver.connect(wetGain);
@@ -371,6 +491,8 @@ class KeyAudioEngine {
       comp.connect(ctx.destination);
 
       this.keyBusInput = input;
+      this.musicDuckGain = duckGain;
+      this.deHarshFilter = deHarsh;
 
       if (typeof ctx.createStereoPanner === "function") {
         this.panBusPool = PAN_ZONES.map((z) => {
@@ -476,6 +598,7 @@ class KeyAudioEngine {
 
   /** 按下触底音（Downstroke） */
   public play(kind: KeyKind, mode: SoundMode, volume: number, combo: number, pan = 0) {
+    this.notifyKeystrokeForAmbience();
     if (mode === "mute" || volume <= 0.01) return;
     const ctx = this.ensureContext();
     if (!ctx) return;
@@ -1216,12 +1339,15 @@ class KeyAudioEngine {
 
   public setAmbienceVolume(volume: number) {
     this.ambienceVol = Math.min(1, Math.max(0.02, volume));
-    if (this.ctx && this.ambienceMasterGain && this.ambienceMode !== "off") {
-      this.ambienceMasterGain.gain.setTargetAtTime(this.ambienceVol, this.ctx.currentTime, 0.08);
-    }
+    this.syncAmbienceTargetGain(0.08);
   }
 
   public stopAmbienceNodes() {
+    if (this.ambienceBreathTimer !== null) {
+      window.clearTimeout(this.ambienceBreathTimer);
+      this.ambienceBreathTimer = null;
+    }
+    this.typingActiveForAmbience = false;
     if (this.idleSuspendTimer !== null) {
       window.clearTimeout(this.idleSuspendTimer);
       this.idleSuspendTimer = null;
@@ -1295,9 +1421,72 @@ class KeyAudioEngine {
       const ctx = this.ctx;
       this.ctx = null;
       this.keyBusInput = null;
+      this.musicDuckGain = null;
+      this.deHarshFilter = null;
       this.panBusPool = [];
       void ctx.close().catch(() => undefined);
     }
+  }
+
+  /** 克制的精密硬件拟音（Earcons）：用耳朵感知锁穿透/静音/模式切换/磁带完成，无需盯屏读小字 */
+  public playEarcon(kind: HardwareEarcon, volume: number) {
+    if (volume <= 0.01) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const vol = Math.min(0.45, volume * 0.6);
+
+    const tone = (
+      freqStart: number,
+      freqEnd: number,
+      offsetSec: number,
+      durSec: number,
+      gainScale: number,
+      type: OscillatorType = "triangle"
+    ) => {
+      const t = now + offsetSec;
+      const osc = ctx.createOscillator();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freqStart, t);
+      if (freqEnd !== freqStart) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, freqEnd), t + durSec);
+      }
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0008, t);
+      g.gain.linearRampToValueAtTime(Math.max(0.001, vol * gainScale), t + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0008, t + durSec);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + durSec + 0.015);
+    };
+
+    switch (kind) {
+      case "lock":
+        tone(960, 740, 0, 0.028, 0.24, "triangle");
+        tone(640, 480, 0.03, 0.036, 0.2, "sine");
+        break;
+      case "unlock":
+        tone(560, 780, 0, 0.026, 0.2, "triangle");
+        tone(820, 1080, 0.032, 0.04, 0.22, "sine");
+        break;
+      case "mute":
+        tone(420, 220, 0, 0.055, 0.22, "sine");
+        break;
+      case "unmute":
+        tone(460, 680, 0, 0.05, 0.22, "sine");
+        break;
+      case "mode_switch":
+        tone(720, 620, 0, 0.024, 0.18, "triangle");
+        break;
+      case "tape_done":
+        // 温暖颂钵五度泛音衰减，结束专注时温柔提醒
+        tone(392.0, 392.0, 0, 1.35, 0.24, "sine");
+        tone(587.33, 587.33, 0.03, 1.15, 0.15, "sine");
+        tone(783.99, 783.99, 0.07, 0.85, 0.08, "sine");
+        break;
+    }
+    this.scheduleIdleSuspend(true);
   }
 
   public playGoalReached(volume: number) {
@@ -1320,6 +1509,7 @@ class KeyAudioEngine {
       osc.start(t);
       osc.stop(t + 0.38);
     });
+    this.scheduleIdleSuspend(true);
   }
 
   private playMilestoneChime(ctx: AudioContext, start: number, vol: number) {

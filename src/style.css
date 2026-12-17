@@ -189,6 +189,7 @@ body,
 }
 .lyric-theme-dark .lyric-k-fill {
   color: #ffffff;
+  contain: layout style;
   font-kerning: none;
   font-variant-ligatures: none;
   text-shadow: 0 0 13px color-mix(in srgb, var(--lyric-accent, #34d399) 38%, transparent);
@@ -215,6 +216,7 @@ body,
 }
 .lyric-theme-light .lyric-k-fill {
   color: #111216;
+  contain: layout style;
   font-kerning: none;
   font-variant-ligatures: none;
   text-shadow: 0 0 9px color-mix(in srgb, var(--lyric-accent, #ff5500) 24%, transparent);
