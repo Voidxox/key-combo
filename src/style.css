@@ -594,10 +594,74 @@ body,
   border-radius: 999px;
 }
 
+/* Codex 风格顶部 2px 流光扫描轨（Agent 执行中 / 警示态余光强感知） */
+.signal-shimmer-track {
+  position: absolute;
+  top: 0;
+  right: 12px;
+  left: 12px;
+  height: 2px;
+  border-radius: 999px;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 30;
+}
+
+.signal-shimmer-beam {
+  position: absolute;
+  inset: 0;
+  width: 44%;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--signal-color, #10a37f) 50%,
+    transparent 100%
+  );
+  animation: signal-beam-glide 1.55s ease-in-out infinite;
+}
+
+.signal-shimmer-solid {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--signal-color, #10b981);
+  opacity: 0.92;
+}
+
+.signal-shimmer-pulse {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  background: var(--signal-color, #f59e0b);
+  animation: signal-rail-pulse 0.9s ease-in-out infinite;
+}
+
+@keyframes signal-beam-glide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(330%);
+  }
+}
+
+@keyframes signal-rail-pulse {
+  0%,
+  100% {
+    opacity: 0.98;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ambient-aura,
   .lyric-k-tok,
-  .lyric-milestone-shimmer::after {
+  .lyric-milestone-shimmer::after,
+  .signal-shimmer-beam,
+  .signal-shimmer-pulse {
     animation: none !important;
   }
 }

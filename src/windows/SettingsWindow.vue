@@ -4,11 +4,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   Check,
+  Copy,
   Download,
   Eye,
   Keyboard,
   Music2,
   Plus,
+  Radio,
   RefreshCw,
   Shield,
   Sparkles,
@@ -16,6 +18,16 @@ import {
   Volume2,
   X,
 } from "lucide-vue-next";
+import AgentBrandIcon from "../components/AgentBrandIcon.vue";
+import {
+  formatSignalSourceName,
+  formatSignalStateText,
+  getPlatformBrand,
+  signalLedColor,
+  type AgentSignalsPayload,
+  type AgentToolHookStatus,
+  type SignalStatusPayload,
+} from "../utils/agentSignal";
 import type { SoundMode } from "../audio/synthEngine";
 import {
   applyScenePreset,
@@ -33,7 +45,7 @@ import {
   type SharedPrefs,
 } from "../utils/prefsBridge";
 
-type NavSection = "modes" | "audio" | "display" | "lyrics" | "data";
+type NavSection = "modes" | "signal" | "audio" | "display" | "lyrics" | "data";
 
 interface InteractionStatusPayload {
   clickThrough: boolean;
@@ -69,6 +81,7 @@ const REST_REMIND_CHOICES: RestRemindMins[] = [30, 45, 60, 0];
 
 const NAV_ITEMS: { id: NavSection; label: string }[] = [
   { id: "modes", label: "场景预设" },
+  { id: "signal", label: "Agent 信号灯" },
   { id: "audio", label: "声学智能" },
   { id: "display", label: "形态与避让" },
   { id: "lyrics", label: "歌词与热键" },
@@ -90,6 +103,9 @@ const customIdes = ref<string[]>([]);
 const newProcessInput = ref("");
 const toastText = ref<string | null>(null);
 const backupInputRef = ref<HTMLInputElement | null>(null);
+const signalStatus = ref<SignalStatusPayload | null>(null);
+const signalBusyToolId = ref<string | null>(null);
+const testSignalPlatform = ref<"codex" | "agy" | "t3code">("codex");
 
 let toastTimer: number | null = null;
 let themeMq: MediaQueryList | null = null;
@@ -145,6 +161,97 @@ async function refreshBackendStatus() {
     // ignore
   }
   await refreshProcesses();
+  await refreshSignalStatus();
+}
+
+async function refreshSignalStatus() {
+  try {
+    signalStatus.value = await invoke<SignalStatusPayload>("get_signal_status");
+  } catch {
+    // ignore
+  }
+}
+
+async function toggleAgentHook(tool: AgentToolHookStatus) {
+  if (signalBusyToolId.value) return;
+  signalBusyToolId.value = tool.id;
+  try {
+    const shouldInstall = !tool.installed || tool.needsSync;
+    const cmd = shouldInstall ? "install_agent_hook" : "uninstall_agent_hook";
+    signalStatus.value = await invoke<SignalStatusPayload>(cmd, { toolId: tool.id });
+    showToast(
+      shouldInstall
+        ? `已接入 ${tool.name} 信号灯 Hook`
+        : `已断开 ${tool.name} 信号灯 Hook`
+    );
+  } catch (err) {
+    showToast(typeof err === "string" ? err : `操作 ${tool.name} 失败`);
+  } finally {
+    signalBusyToolId.value = null;
+  }
+}
+
+async function triggerTestSignal(state: "working" | "attention" | "done" | "error") {
+  try {
+    const labelMap: Record<typeof state, string> = {
+      working: "正在思考与执行工具...",
+      attention: "等待你的确认或输入",
+      done: "本回合任务已完成",
+      error: "构建或命令执行报错",
+    };
+    const source = testSignalPlatform.value;
+    await invoke("emit_test_signal", {
+      source,
+      state,
+      label: labelMap[state],
+    });
+    showToast(`已触发 ${formatSignalSourceName(source)} · ${formatSignalStateText(state)}`);
+  } catch {
+    showToast("发送测试信号失败");
+  }
+}
+
+async function triggerMultiPlatformPreview() {
+  try {
+    await invoke("emit_test_signal", {
+      source: "codex",
+      state: "working",
+      label: "正在修改代码...",
+    });
+    await invoke("emit_test_signal", {
+      source: "agy",
+      state: "done",
+      label: "单测全部通过",
+    });
+    await invoke("emit_test_signal", {
+      source: "t3code",
+      state: "attention",
+      label: "等待审批命令",
+    });
+    showToast("已点亮 Codex + AGY + T3 Code 三平台并发态");
+  } catch {
+    showToast("发送并发预览失败");
+  }
+}
+
+async function clearAllSignals() {
+  try {
+    await invoke("emit_test_signal", { source: "all", state: "clear", label: null });
+    showToast("已清空全部信号灯");
+  } catch {
+    // ignore
+  }
+}
+
+async function copyWebhookSnippet() {
+  const port = signalStatus.value?.port || 19847;
+  const snippet = `curl.exe -s -m 1 -X POST "http://127.0.0.1:${port}/signal?source=build&state=done&label=BuildOK"`;
+  try {
+    await navigator.clipboard.writeText(snippet);
+    showToast("已复制本地 Webhook 命令");
+  } catch {
+    showToast("复制失败，请手动复制");
+  }
 }
 
 async function refreshProcesses() {
@@ -323,6 +430,16 @@ onMounted(async () => {
       micMuted.value = Boolean(ev.payload.micMuted);
     })
   );
+  unlisteners.push(
+    await listen<AgentSignalsPayload>("agent-signals-updated", (ev) => {
+      if (signalStatus.value && Array.isArray(ev.payload?.channels)) {
+        signalStatus.value = {
+          ...signalStatus.value,
+          channels: ev.payload.channels,
+        };
+      }
+    })
+  );
 });
 
 onBeforeUnmount(() => {
@@ -379,6 +496,7 @@ onBeforeUnmount(() => {
           @click="activeNav = item.id"
         >
           <Sparkles v-if="item.id === 'modes'" class="h-3.5 w-3.5 shrink-0" />
+          <Radio v-else-if="item.id === 'signal'" class="h-3.5 w-3.5 shrink-0" />
           <Volume2 v-else-if="item.id === 'audio'" class="h-3.5 w-3.5 shrink-0" />
           <Eye v-else-if="item.id === 'display'" class="h-3.5 w-3.5 shrink-0" />
           <Music2 v-else-if="item.id === 'lyrics'" class="h-3.5 w-3.5 shrink-0" />
@@ -456,6 +574,341 @@ onBeforeUnmount(() => {
               </span>
             </div>
           </button>
+        </div>
+      </section>
+
+      <!-- 1.5 Agent 信号灯 -->
+      <section v-else-if="activeNav === 'signal'" class="space-y-4">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <h2 class="text-[15px] font-bold">Agent 信号灯（余光感知）</h2>
+            <p class="mt-0.5 text-[11.5px]" :class="isLight ? 'text-zinc-500' : 'text-zinc-400'">
+              平时完全隐身；Codex / AGY / T3 Code 执行、等待确认或完成时，机身亮起微型通道 LED 并轻响提示，切回窗口自动消灯。
+            </p>
+          </div>
+          <button
+            type="button"
+            class="flex shrink-0 items-center gap-1 rounded-[7px] border px-2 py-1 text-[11px] font-medium transition-colors"
+            :class="isLight ? 'border-black/10 hover:bg-black/5' : 'border-white/10 hover:bg-white/10'"
+            title="重新扫描本机 Agent 工具配置"
+            @click="refreshSignalStatus"
+          >
+            <RefreshCw class="h-3 w-3" />
+            刷新
+          </button>
+        </div>
+
+        <!-- 总开关与提示音 -->
+        <div
+          class="space-y-3 rounded-[12px] border p-3.5"
+          :class="isLight ? 'border-black/[0.08] bg-white/85' : 'border-white/[0.08] bg-white/[0.035]'"
+        >
+          <div class="flex items-center justify-between gap-3">
+            <div>
+              <div class="font-medium">开启桌面信号灯</div>
+              <div class="text-[11px]" :class="isLight ? 'text-zinc-500' : 'text-zinc-400'">
+                在标准台、灵动胶囊与空气浮层态展示活跃 Agent 状态灯与 4.5s 短提示
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              :aria-checked="prefs.signalEnabled"
+              class="relative h-[20px] w-[36px] shrink-0 rounded-full transition-colors"
+              :style="prefs.signalEnabled ? { backgroundColor: accentHex } : undefined"
+              :class="prefs.signalEnabled ? '' : isLight ? 'bg-zinc-300' : 'bg-zinc-700'"
+              @click="
+                patchPrefs(
+                  { signalEnabled: !prefs.signalEnabled },
+                  !prefs.signalEnabled ? '已开启 Agent 信号灯' : '已关闭 Agent 信号灯'
+                )
+              "
+            >
+              <span
+                class="absolute top-[2px] left-[2px] h-[16px] w-[16px] rounded-full bg-white shadow-xs transition-transform"
+                :class="prefs.signalEnabled ? 'translate-x-[16px]' : 'translate-x-0'"
+              />
+            </button>
+          </div>
+
+          <div
+            class="flex items-center justify-between gap-3 border-t pt-3"
+            :class="isLight ? 'border-black/[0.06]' : 'border-white/[0.06]'"
+          >
+            <div>
+              <div class="font-medium">信号硬件提示音</div>
+              <div class="text-[11px]" :class="isLight ? 'text-zinc-500' : 'text-zinc-400'">
+                等待确认=双短滴 · 完成=清润马林巴 · 报错=低沉双响（开会占麦时自动静默）
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              :aria-checked="prefs.signalSound"
+              class="relative h-[20px] w-[36px] shrink-0 rounded-full transition-colors"
+              :style="prefs.signalSound ? { backgroundColor: accentHex } : undefined"
+              :class="prefs.signalSound ? '' : isLight ? 'bg-zinc-300' : 'bg-zinc-700'"
+              @click="
+                patchPrefs(
+                  { signalSound: !prefs.signalSound },
+                  !prefs.signalSound ? '已开启信号提示音' : '已静音信号提示音'
+                )
+              "
+            >
+              <span
+                class="absolute top-[2px] left-[2px] h-[16px] w-[16px] rounded-full bg-white shadow-xs transition-transform"
+                :class="prefs.signalSound ? 'translate-x-[16px]' : 'translate-x-0'"
+              />
+            </button>
+          </div>
+        </div>
+
+        <!-- 一键接入本机 Agent Hook -->
+        <div
+          class="space-y-2.5 rounded-[12px] border p-3.5"
+          :class="isLight ? 'border-black/[0.08] bg-white/85' : 'border-white/[0.08] bg-white/[0.035]'"
+        >
+          <div class="flex items-center justify-between">
+            <div class="font-medium">一键接入本机 Agent（无损合并，绝不覆盖原有 Hook）</div>
+            <span
+              class="font-tech text-[10.5px]"
+              :class="isLight ? 'text-zinc-500' : 'text-zinc-400'"
+            >
+              127.0.0.1:{{ signalStatus?.port || 19847 }}
+            </span>
+          </div>
+
+          <div class="space-y-2">
+            <div
+              v-for="tool in signalStatus?.tools ?? []"
+              :key="tool.id"
+              class="flex items-center justify-between gap-3 rounded-[9px] border px-3 py-2.5"
+              :class="
+                isLight
+                  ? 'border-black/[0.07] bg-black/[0.02]'
+                  : 'border-white/[0.07] bg-white/[0.025]'
+              "
+            >
+              <div class="flex min-w-0 flex-1 items-center gap-2.5">
+                <div
+                  class="flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-[7px] border"
+                  :style="{
+                    backgroundColor: isLight
+                      ? getPlatformBrand(tool.id).brandSoftLight
+                      : getPlatformBrand(tool.id).brandSoftDark,
+                    borderColor: getPlatformBrand(tool.id).brandBorder,
+                  }"
+                >
+                  <AgentBrandIcon :source="tool.id" :size="15" />
+                </div>
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="text-[12.5px] font-semibold">{{ tool.name }}</span>
+                    <span
+                      class="rounded px-1.5 py-[1px] text-[10px] font-medium"
+                      :class="
+                        tool.installed && !tool.needsSync
+                          ? 'bg-emerald-500/15 text-emerald-500'
+                          : tool.needsSync
+                            ? 'bg-amber-500/15 text-amber-500'
+                            : tool.detected
+                              ? isLight
+                                ? 'bg-black/[0.06] text-zinc-600'
+                                : 'bg-white/[0.08] text-zinc-300'
+                              : 'bg-zinc-500/15 text-zinc-500'
+                      "
+                    >
+                      {{
+                        tool.installed && !tool.needsSync
+                          ? "已接入"
+                          : tool.needsSync
+                            ? "需同步路径"
+                            : tool.detected
+                              ? "已检测到"
+                              : "未检测到"
+                      }}
+                    </span>
+                    <span
+                      v-if="tool.targetCount > 1"
+                      class="font-tech text-[10px]"
+                      :class="isLight ? 'text-zinc-500' : 'text-zinc-400'"
+                    >
+                      {{ tool.targetCount }} 个实例
+                    </span>
+                  </div>
+                  <div
+                    class="mt-0.5 text-[11px] leading-snug"
+                    :class="isLight ? 'text-zinc-500' : 'text-zinc-400'"
+                  >
+                    {{ tool.detail }}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                :disabled="!tool.detected || signalBusyToolId === tool.id"
+                class="shrink-0 rounded-[7px] px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-40"
+                :style="
+                  !tool.installed || tool.needsSync
+                    ? { backgroundColor: accentHex, color: accentInk }
+                    : undefined
+                "
+                :class="
+                  tool.installed && !tool.needsSync
+                    ? isLight
+                      ? 'border border-black/12 text-zinc-700 hover:bg-black/5'
+                      : 'border border-white/12 text-zinc-300 hover:bg-white/10'
+                    : ''
+                "
+                @click="toggleAgentHook(tool)"
+              >
+                {{
+                  signalBusyToolId === tool.id
+                    ? "处理中..."
+                    : tool.needsSync
+                      ? "同步路径"
+                      : tool.installed
+                        ? "断开"
+                        : "一键接入"
+                }}
+              </button>
+            </div>
+          </div>
+
+          <p class="text-[10.5px] leading-relaxed" :class="isLight ? 'text-zinc-500' : 'text-zinc-400'">
+            提示：Hook 仅发送状态码（working / attention / done），绝不读取对话或代码内容；KeyCombo 关闭时 Hook 自动 0 报错静默放行。Codex 首次加载新 Hook 时可能提示信任确认。
+          </p>
+        </div>
+
+        <!-- 实时频道与一键试灯 -->
+        <div
+          class="space-y-2.5 rounded-[12px] border p-3.5"
+          :class="isLight ? 'border-black/[0.08] bg-white/85' : 'border-white/[0.08] bg-white/[0.035]'"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5">
+              <span class="font-medium">一键试灯 & 试听</span>
+              <div
+                class="flex items-center rounded-[7px] p-[2px]"
+                :class="isLight ? 'bg-black/[0.06]' : 'bg-white/[0.06]'"
+              >
+                <button
+                  v-for="plat in [
+                    { id: 'codex', label: 'Codex' },
+                    { id: 'agy', label: 'AGY' },
+                    { id: 't3code', label: 'T3' },
+                  ] as const"
+                  :key="plat.id"
+                  type="button"
+                  class="flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[10.5px] font-semibold transition-all"
+                  :style="
+                    testSignalPlatform === plat.id
+                      ? {
+                          color: getPlatformBrand(plat.id).brandHex,
+                          backgroundColor: isLight
+                            ? 'rgba(255,255,255,0.95)'
+                            : 'rgba(255,255,255,0.12)',
+                        }
+                      : undefined
+                  "
+                  :class="
+                    testSignalPlatform === plat.id
+                      ? 'shadow-2xs'
+                      : isLight
+                        ? 'text-zinc-500 hover:text-zinc-800'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                  "
+                  @click="testSignalPlatform = plat.id"
+                >
+                  <AgentBrandIcon :source="plat.id" :size="11" />
+                  <span>{{ plat.label }}</span>
+                </button>
+              </div>
+            </div>
+            <button
+              v-if="(signalStatus?.channels?.length ?? 0) > 0"
+              type="button"
+              class="text-[11px] underline-offset-2 hover:underline"
+              :style="{ color: accentHex }"
+              @click="clearAllSignals"
+            >
+              清空灯光 ({{ signalStatus?.channels.length }})
+            </button>
+          </div>
+
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="demo in [
+                { state: 'working', label: '执行中（旋转弧）' },
+                { state: 'attention', label: '等待确认（琥珀脉冲）' },
+                { state: 'done', label: '已完成（绿勾光环）' },
+                { state: 'error', label: '报错（红闪）' },
+              ] as const"
+              :key="demo.state"
+              type="button"
+              class="flex items-center gap-1.5 rounded-[7px] border px-2.5 py-1.5 text-[11px] font-medium transition-colors"
+              :class="isLight ? 'border-black/10 hover:bg-black/5' : 'border-white/10 hover:bg-white/10'"
+              @click="triggerTestSignal(demo.state)"
+            >
+              <span
+                class="h-2 w-2 rounded-full"
+                :style="{
+                  backgroundColor:
+                    demo.state === 'working'
+                      ? getPlatformBrand(testSignalPlatform).brandHex
+                      : signalLedColor(demo.state),
+                }"
+              />
+              <span>{{ demo.label }}</span>
+            </button>
+            <button
+              type="button"
+              class="flex items-center gap-1.5 rounded-[7px] px-2.5 py-1.5 text-[11px] font-semibold transition-colors"
+              :style="{ backgroundColor: `${accentHex}20`, color: accentHex }"
+              @click="triggerMultiPlatformPreview"
+            >
+              三平台并发预览
+            </button>
+          </div>
+
+          <div
+            v-if="(signalStatus?.channels?.length ?? 0) > 0"
+            class="flex flex-wrap gap-1.5 border-t pt-2.5"
+            :class="isLight ? 'border-black/[0.06]' : 'border-white/[0.06]'"
+          >
+            <span
+              v-for="ch in signalStatus?.channels ?? []"
+              :key="ch.source"
+              class="font-tech flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10.5px]"
+              :class="isLight ? 'border-black/10 bg-white' : 'border-white/10 bg-white/[0.05]'"
+            >
+              <span
+                class="h-1.5 w-1.5 rounded-full"
+                :style="{ backgroundColor: signalLedColor(ch.state) }"
+              />
+              <span>{{ formatSignalSourceName(ch.source) }}</span>
+              <span class="opacity-65">{{ ch.label || formatSignalStateText(ch.state) }}</span>
+            </span>
+          </div>
+
+          <div
+            class="flex items-center justify-between gap-2 border-t pt-2.5 text-[11px]"
+            :class="isLight ? 'border-black/[0.06] text-zinc-500' : 'border-white/[0.06] text-zinc-400'"
+          >
+            <span class="font-tech truncate">
+              自定义构建接入：POST http://127.0.0.1:{{ signalStatus?.port || 19847 }}/signal
+            </span>
+            <button
+              type="button"
+              class="flex shrink-0 items-center gap-1 rounded-[6px] border px-2 py-1 text-[10.5px] font-medium"
+              :class="isLight ? 'border-black/10 text-zinc-700 hover:bg-black/5' : 'border-white/10 text-zinc-200 hover:bg-white/10'"
+              @click="copyWebhookSnippet"
+            >
+              <Copy class="h-3 w-3" />
+              复制 curl
+            </button>
+          </div>
         </div>
       </section>
 

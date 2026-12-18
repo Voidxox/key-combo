@@ -1,8 +1,11 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import LyricStage from "./LyricStage.vue";
+import SignalLedStrip from "./SignalLedStrip.vue";
+import type { AgentSignalChannel } from "../utils/agentSignal";
 import type { LyricMotionStyle, LyricSnapshot } from "../utils/lyricsClient";
 
-defineProps<{
+const props = defineProps<{
   hasLiveLyrics: boolean;
   lyricSnap: LyricSnapshot;
   lyricStyle: LyricMotionStyle;
@@ -21,11 +24,20 @@ defineProps<{
   focusTapePaused: boolean;
   focusTapeClock: string;
   dragging?: boolean;
+  agentSignals?: AgentSignalChannel[];
 }>();
 
 const emit = defineEmits<{
   exitGhost: [];
+  dismissSignal: [source: string];
 }>();
+
+const hasUrgentSignal = computed(() =>
+  Boolean(props.agentSignals?.some((ch) => ch.state !== "working"))
+);
+const showGhostSignalTakeover = computed(
+  () => Boolean(props.agentSignals && props.agentSignals.length > 0) && (hasUrgentSignal.value || !props.hasLiveLyrics)
+);
 </script>
 
 <template>
@@ -40,7 +52,32 @@ const emit = defineEmits<{
     @dblclick.stop="emit('exitGhost')"
   >
     <div
-      v-if="toastText"
+      v-if="showGhostSignalTakeover && agentSignals"
+      class="relative z-20 flex h-full w-full items-center justify-center"
+    >
+      <SignalLedStrip
+        :channels="agentSignals"
+        :light="light"
+        variant="ghost"
+        @dismiss="emit('dismissSignal', $event)"
+      />
+    </div>
+
+    <template v-else>
+      <div
+        v-if="agentSignals && agentSignals.length > 0"
+        class="absolute top-0.5 right-2.5 z-20"
+      >
+        <SignalLedStrip
+          :channels="agentSignals"
+          :light="light"
+          variant="hud"
+          @dismiss="emit('dismissSignal', $event)"
+        />
+      </div>
+
+      <div
+        v-if="toastText"
       class="pointer-events-none truncate text-center text-[11.5px] font-semibold tracking-tight"
       :style="{ color: accentHex }"
     >
@@ -117,6 +154,7 @@ const emit = defineEmits<{
         {{ focusTapeClock }}
       </span>
     </div>
+    </template>
 
     <!-- 极细 2px 呼吸律动底线 -->
     <div

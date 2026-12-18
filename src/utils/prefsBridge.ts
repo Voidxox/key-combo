@@ -59,6 +59,8 @@ export interface SharedPrefs {
   restRemindMins: RestRemindMins;
   allowBrowserLyrics: boolean;
   simplifyTraditionalLyrics: boolean;
+  signalEnabled: boolean;
+  signalSound: boolean;
 }
 
 export interface ScenePresetDef {
@@ -130,6 +132,8 @@ export function readSharedPrefs(): SharedPrefs {
     restRemindMins: 45,
     allowBrowserLyrics: false,
     simplifyTraditionalLyrics: true,
+    signalEnabled: true,
+    signalSound: true,
   };
 
   try {
@@ -179,6 +183,12 @@ export function readSharedPrefs(): SharedPrefs {
     }
     if (localStorage.getItem("keycombo:simplifyTraditionalLyrics") === "0") {
       prefs.simplifyTraditionalLyrics = false;
+    }
+    if (localStorage.getItem("keycombo:signalEnabled") === "0") {
+      prefs.signalEnabled = false;
+    }
+    if (localStorage.getItem("keycombo:signalSound") === "0") {
+      prefs.signalSound = false;
     }
   } catch {
     // ignore storage errors
@@ -266,6 +276,12 @@ export function writeSharedPrefs(
         "keycombo:simplifyTraditionalLyrics",
         patch.simplifyTraditionalLyrics ? "1" : "0"
       );
+    }
+    if (patch.signalEnabled !== undefined) {
+      localStorage.setItem("keycombo:signalEnabled", patch.signalEnabled ? "1" : "0");
+    }
+    if (patch.signalSound !== undefined) {
+      localStorage.setItem("keycombo:signalSound", patch.signalSound ? "1" : "0");
     }
   } catch {
     // ignore storage errors

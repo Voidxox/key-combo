@@ -1,8 +1,10 @@
 mod lyrics_net;
 mod music;
+pub mod signal;
 
 use lyrics_net::NeteaseLyricCandidate;
 use music::{MediaInfoPayload, MediaSessionSummary, MusicState};
+use signal::{AgentSignalChannel, SignalState, SignalStatusPayload};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -1304,6 +1306,9 @@ fn refresh_foreground_process(app: &AppHandle, hwnd_hint: Option<isize>, force: 
 
     let proc_name = get_process_name_for_hwnd(target_hwnd);
     let fg_cat = if let Some(ref name) = proc_name {
+        if let Some(sig_state) = app.try_state::<Arc<SignalState>>() {
+            signal::handle_foreground_process(app, &sig_state, name);
+        }
         let builtin = classify_process_name(name);
         if builtin != CAT_IDE
             && builtin != CAT_TERMINAL
@@ -2626,6 +2631,47 @@ impl Drop for HighResWaiter {
     }
 }
 
+#[tauri::command]
+fn get_signal_status(signal_state: tauri::State<'_, Arc<SignalState>>) -> SignalStatusPayload {
+    signal::get_signal_status_snapshot(&signal_state)
+}
+
+#[tauri::command]
+fn install_agent_hook(
+    signal_state: tauri::State<'_, Arc<SignalState>>,
+    tool_id: String,
+) -> Result<SignalStatusPayload, String> {
+    signal::set_agent_hook_installed(&signal_state, &tool_id, true)
+}
+
+#[tauri::command]
+fn uninstall_agent_hook(
+    signal_state: tauri::State<'_, Arc<SignalState>>,
+    tool_id: String,
+) -> Result<SignalStatusPayload, String> {
+    signal::set_agent_hook_installed(&signal_state, &tool_id, false)
+}
+
+#[tauri::command]
+fn emit_test_signal(
+    app: AppHandle,
+    signal_state: tauri::State<'_, Arc<SignalState>>,
+    source: String,
+    state: String,
+    label: Option<String>,
+) -> Vec<AgentSignalChannel> {
+    signal::apply_signal(&app, &signal_state, &source, &state, label.as_deref())
+}
+
+#[tauri::command]
+fn dismiss_agent_signal(
+    app: AppHandle,
+    signal_state: tauri::State<'_, Arc<SignalState>>,
+    source: Option<String>,
+) -> Vec<AgentSignalChannel> {
+    signal::dismiss_signal(&app, &signal_state, source.as_deref())
+}
+
 /// 原生高帧率无模态拖拽引擎：
 /// - 彻底摆脱 Win32 WM_NCLBUTTONDOWN 模态循环与 IPC 起手卡顿
 /// - 4ms 高精度定时器紧贴 120Hz/165Hz/240Hz 显示器刷新，0 死区跟手
@@ -2919,10 +2965,13 @@ pub fn run() {
 
     let music_state = Arc::new(MusicState::default());
     let music_for_setup = Arc::clone(&music_state);
+    let signal_state = Arc::new(SignalState::default());
+    let signal_for_setup = Arc::clone(&signal_state);
 
     tauri::Builder::default()
         .manage(app_state)
         .manage(music_state)
+        .manage(signal_state)
         .invoke_handler(tauri::generate_handler![
             set_click_through,
             set_code_only,
@@ -2949,6 +2998,11 @@ pub fn run() {
             media_seek,
             search_netease_lyrics,
             to_simplified_chinese,
+            get_signal_status,
+            install_agent_hook,
+            uninstall_agent_hook,
+            emit_test_signal,
+            dismiss_agent_signal,
             set_hud_layout,
             begin_hud_drag,
             hide_to_tray,
@@ -3018,6 +3072,7 @@ pub fn run() {
             spawn_context_and_snap_watcher(app.handle().clone());
             music::spawn_media_poller(app.handle().clone(), Arc::clone(&music_for_setup));
             music::spawn_wasapi_spectrum(app.handle().clone(), Arc::clone(&music_for_setup));
+            signal::spawn_signal_server(app.handle().clone(), Arc::clone(&signal_for_setup));
 
             // 全部开关项统一采用原生勾选 CheckMenuItem，并与主界面实时双向同步，打开菜单一眼可知当前选中状态
             let toggle_show = CheckMenuItem::with_id(

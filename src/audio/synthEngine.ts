@@ -1489,6 +1489,60 @@ class KeyAudioEngine {
     this.scheduleIdleSuspend(true);
   }
 
+  /** Agent 信号灯轻量化硬件提示音（带平台音高辨识度，克制清脆，适合余耳感知） */
+  public playSignalChime(
+    kind: "done" | "attention" | "error",
+    volume: number,
+    pitchRatio = 1.0
+  ) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const vol = Math.min(0.75, Math.max(0.28, volume * 1.15));
+    const p = Math.min(1.4, Math.max(0.8, pitchRatio));
+
+    const tone = (
+      freqStart: number,
+      freqEnd: number,
+      offsetSec: number,
+      durSec: number,
+      gainScale: number,
+      type: OscillatorType = "sine"
+    ) => {
+      const t = now + offsetSec;
+      const osc = ctx.createOscillator();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freqStart * p, t);
+      if (freqEnd !== freqStart) {
+        osc.frequency.exponentialRampToValueAtTime(Math.max(40, freqEnd * p), t + durSec);
+      }
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0008, t);
+      g.gain.linearRampToValueAtTime(Math.max(0.001, vol * gainScale), t + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0008, t + durSec);
+      osc.connect(g);
+      g.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + durSec + 0.02);
+    };
+
+    if (kind === "done") {
+      // 清润马林巴五度上扬收尾音
+      tone(523.25, 523.25, 0, 0.28, 0.30, "sine");
+      tone(783.99, 783.99, 0.068, 0.44, 0.34, "sine");
+      tone(1567.98, 1567.98, 0.07, 0.16, 0.08, "triangle");
+    } else if (kind === "attention") {
+      // 清脆硬件双短滴（等待确认 / 提问）
+      tone(880, 860, 0, 0.065, 0.32, "triangle");
+      tone(1046.5, 1020, 0.098, 0.085, 0.36, "sine");
+    } else {
+      // 低沉机械双闷响（报错中断）
+      tone(240, 195, 0, 0.10, 0.34, "triangle");
+      tone(185, 145, 0.115, 0.16, 0.36, "triangle");
+    }
+    this.scheduleIdleSuspend(true);
+  }
+
   public playGoalReached(volume: number) {
     if (volume <= 0.01) return;
     const ctx = this.ensureContext();

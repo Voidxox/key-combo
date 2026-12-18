@@ -27,7 +27,17 @@ import {
 import PulseScope, { type VizMode } from "./components/PulseScope.vue";
 import LyricStage from "./components/LyricStage.vue";
 import GhostOverlay from "./components/GhostOverlay.vue";
+import SignalLedStrip from "./components/SignalLedStrip.vue";
 import StatsPanel, { type MediaInfo } from "./components/StatsPanel.vue";
+import {
+  formatSignalToast,
+  getPlatformBrand,
+  signalLedColor,
+  signalRimShadow,
+  type AgentSignalChannel,
+  type AgentSignalsPayload,
+  type SignalStatusPayload,
+} from "./utils/agentSignal";
 import {
   applyScenePreset,
   COMBO_TOLERANCE_MS,
@@ -203,6 +213,34 @@ const restRemindMins = ref<RestRemindMins>(initial.restRemindMins);
 const allowBrowserLyrics = ref(initial.allowBrowserLyrics);
 const fatigueGuard = ref(initial.fatigueGuard);
 const breathingAmbience = ref(initial.breathingAmbience);
+const signalEnabled = ref(initial.signalEnabled);
+const signalSound = ref(initial.signalSound);
+const agentChannels = ref<AgentSignalChannel[]>([]);
+const signalToastText = ref<string | null>(null);
+let signalToastTimer: number | null = null;
+const visibleAgentChannels = computed(() => (signalEnabled.value ? agentChannels.value : []));
+const primaryAgentChannel = computed<AgentSignalChannel | null>(
+  () => visibleAgentChannels.value[0] ?? null
+);
+const hasUrgentAgentSignal = computed(
+  () =>
+    signalEnabled.value &&
+    agentChannels.value.some((ch) => ch.state !== "working")
+);
+const hasAgentStageTakeover = computed(
+  () =>
+    visibleAgentChannels.value.length > 0 &&
+    (hasUrgentAgentSignal.value || !hasLiveLyricsView.value)
+);
+const chassisSignalColor = computed(() => {
+  const ch = primaryAgentChannel.value;
+  if (!ch) return "";
+  return ch.state === "working" ? getPlatformBrand(ch.source).brandHex : signalLedColor(ch.state);
+});
+const chassisSignalStyle = computed(() => {
+  const shadow = signalRimShadow(visibleAgentChannels.value, isLight.value);
+  return shadow ? { boxShadow: shadow } : undefined;
+});
 const comboWindowMs = computed(() => COMBO_TOLERANCE_MS[comboTolerance.value]);
 const hotkeyMode = ref<InteractionStatusPayload["hotkeyMode"]>("ctrl_alt");
 const todayRecord = ref<DailyRecord>(initial.rec);
@@ -654,6 +692,7 @@ const transientOverlay = computed(() => {
   if (volumeHudVisible.value) {
     return soundMode.value === "mute" ? "敲键已静音" : `敲键音量 ${Math.round(volume.value * 100)}%`;
   }
+  if (signalToastText.value && !hasAgentStageTakeover.value) return signalToastText.value;
   if (milestoneText.value) return milestoneText.value;
   if (soundToastText.value) return soundToastText.value;
   return null;
@@ -669,6 +708,7 @@ const effectiveDimmed = computed(
     !volumeHudVisible.value &&
     !spectrumActive.value &&
     !focusTapeRunning.value &&
+    !hasUrgentAgentSignal.value &&
     combo.value === 0
 );
 const clickThroughDimmed = computed(
@@ -1193,6 +1233,11 @@ function reloadFromSharedPrefs(statsChanged = false) {
   comboTolerance.value = p.comboTolerance;
   restRemindMins.value = p.restRemindMins;
   allowBrowserLyrics.value = p.allowBrowserLyrics;
+  signalEnabled.value = p.signalEnabled;
+  signalSound.value = p.signalSound;
+  if (!p.signalEnabled) {
+    signalToastText.value = null;
+  }
 
   if (prevCompact !== compactMode.value || prevGhost !== ghostMode.value) {
     void syncHudWindowSize(true);
@@ -2397,6 +2442,44 @@ onMounted(async () => {
     })
   );
   unlisteners.push(
+    await listen<AgentSignalsPayload>("agent-signals-updated", (ev) => {
+      const payload = ev.payload;
+      agentChannels.value = Array.isArray(payload?.channels) ? payload.channels : [];
+      if (!signalEnabled.value) return;
+      const nextState = payload?.transitionedTo;
+      if (
+        payload?.changedSource &&
+        (nextState === "attention" || nextState === "done" || nextState === "error")
+      ) {
+        isIdleDimmed.value = false;
+        lastActivityWallMs = Date.now();
+        signalToastText.value = formatSignalToast(
+          payload.changedSource,
+          nextState,
+          payload.changedLabel
+        );
+        if (signalToastTimer !== null) window.clearTimeout(signalToastTimer);
+        signalToastTimer = window.setTimeout(() => {
+          signalToastText.value = null;
+        }, 4500);
+        if (signalSound.value && !micMuted.value) {
+          audioEngine.playSignalChime(
+            nextState,
+            volume.value,
+            getPlatformBrand(payload.changedSource).pitchRatio
+          );
+        }
+      }
+    })
+  );
+  void invoke<SignalStatusPayload>("get_signal_status")
+    .then((st) => {
+      if (Array.isArray(st?.channels)) {
+        agentChannels.value = st.channels;
+      }
+    })
+    .catch(() => undefined);
+  unlisteners.push(
     await listen<PrefsChangedPayload>("prefs-changed", (ev) => {
       if (ev.payload?.sender === "main") return;
       reloadFromSharedPrefs(Boolean(ev.payload?.statsChanged));
@@ -2483,6 +2566,7 @@ onBeforeUnmount(() => {
   if (milestoneTimer !== null) window.clearTimeout(milestoneTimer);
   if (lyricMilestoneTimer !== null) window.clearTimeout(lyricMilestoneTimer);
   if (soundToastTimer !== null) window.clearTimeout(soundToastTimer);
+  if (signalToastTimer !== null) window.clearTimeout(signalToastTimer);
   if (volTimer !== null) window.clearTimeout(volTimer);
   if (themeMediaQuery && themeMediaQueryListener) {
     themeMediaQuery.removeEventListener("change", themeMediaQueryListener);
@@ -2493,6 +2577,11 @@ onBeforeUnmount(() => {
   if (vuPeakDecayTimer !== null) window.clearInterval(vuPeakDecayTimer);
   for (const un of unlisteners) un();
 });
+
+function dismissAgentSignal(source: string) {
+  signalToastText.value = null;
+  void invoke("dismiss_agent_signal", { source }).catch(() => undefined);
+}
 
 function vuCellClass(index: number): string {
   if (index < vuLitCount.value) {
@@ -2560,8 +2649,10 @@ function vuCellClass(index: number): string {
       :focus-tape-paused="focusTapePaused"
       :focus-tape-clock="formatClock(focusTapeRemaining)"
       :dragging="isHudDragging"
+      :agent-signals="visibleAgentChannels"
       @wheel.prevent="onWheelVolume"
       @exit-ghost="toggleGhostMode"
+      @dismiss-signal="dismissAgentSignal"
     />
 
     <!-- 单一雕塑感一体化机身（曜石黑 / 暖白陶双材质统一视觉语言 + 专辑双色弥散氛围光） -->
@@ -2583,7 +2674,24 @@ function vuCellClass(index: number): string {
               : 'ring-1 ring-white/55'
             : '',
       ]"
+      :style="chassisSignalStyle"
     >
+      <!-- Codex 风格顶部 2px 流光扫描轨（区分各平台品牌色，余光一眼感知） -->
+      <div
+        v-if="primaryAgentChannel"
+        class="signal-shimmer-track"
+        :style="{ '--signal-color': chassisSignalColor }"
+      >
+        <span
+          :class="
+            primaryAgentChannel.state === 'working'
+              ? 'signal-shimmer-beam'
+              : primaryAgentChannel.state === 'attention' || primaryAgentChannel.state === 'error'
+                ? 'signal-shimmer-pulse'
+                : 'signal-shimmer-solid'
+          "
+        />
+      </div>
       <!-- 专辑封面双色弥散流光底层（仅放歌且未淡隐时激活，纯 GPU 合成） -->
       <div
         v-if="ambientAuraColors && !effectiveDimmed"
@@ -2603,6 +2711,20 @@ function vuCellClass(index: number): string {
         @dblclick.stop="toggleCompactMode"
         @wheel.prevent="onWheelVolume"
       >
+        <!-- Agent 信号接管态（等待确认 / 已完成 / 报错，或未放歌词时执行中）：整颗灵动胶囊直接变身 Codex 风格平台任务条 -->
+        <div
+          v-if="hasAgentStageTakeover && !volumeHudVisible"
+          class="relative z-10 flex h-full w-full items-center pr-2"
+        >
+          <SignalLedStrip
+            :channels="visibleAgentChannels"
+            :light="isLight"
+            variant="capsule"
+            @dismiss="dismissAgentSignal"
+          />
+        </div>
+
+        <template v-else>
         <!-- 左侧：放歌时显示缓慢旋转的迷你黑胶唱片（带斜纹反光与专辑微光晕）；无歌时显示连击数 -->
         <div
           v-if="mediaInfo.coverDataUrl && (mediaInfo.isPlaying || spectrumActive)"
@@ -2764,8 +2886,15 @@ function vuCellClass(index: number): string {
           </div>
         </div>
 
-        <!-- 右侧：5 柱实时迷你音频均衡器（点击一键切歌词动效）+ 专注磁带微点 + 精巧连击数 / 音量 -->
-        <div class="mr-[6px] flex shrink-0 items-center gap-2">
+        <!-- 右侧：Agent 通道 LED + 5 柱实时迷你音频均衡器 + 专注磁带微点 + 精巧连击数 / 音量 -->
+        <div class="mr-[6px] flex shrink-0 items-center gap-1.5">
+          <SignalLedStrip
+            v-if="visibleAgentChannels.length > 0 && !volumeHudVisible"
+            :channels="visibleAgentChannels"
+            :light="isLight"
+            variant="pill"
+            @dismiss="dismissAgentSignal"
+          />
           <button
             v-if="(mediaInfo.isPlaying || spectrumActive) && !volumeHudVisible"
             type="button"
@@ -2825,6 +2954,7 @@ function vuCellClass(index: number): string {
             ×{{ combo }}
           </span>
         </div>
+        </template>
 
         <!-- 悬停浮现角标关闭微钮（贴最右上角且右侧预留净空，绝不压盖连击数字或均衡器） -->
         <button
@@ -3016,6 +3146,32 @@ function vuCellClass(index: number): string {
               >
                 <Keyboard v-if="volumeHudVisible" class="h-2.5 w-2.5 shrink-0 opacity-85" />
                 <span>{{ transientOverlay }}</span>
+              </div>
+
+              <!-- Agent 信号灯舞台层：
+                   - 紧急/完成/报错 或 未放歌词时：全宽 Codex 风格品牌任务卡（图标瓷砖 + 平台名 + 语义胶囊 + 动态弧环/脉冲/绿勾）
+                   - 放歌词且后台执行中：右上角悬浮高辨识度品牌徽标条，不遮挡歌词 -->
+              <div
+                v-if="hasAgentStageTakeover"
+                class="absolute inset-0 z-[19]"
+              >
+                <SignalLedStrip
+                  :channels="visibleAgentChannels"
+                  :light="isLight"
+                  variant="stage"
+                  @dismiss="dismissAgentSignal"
+                />
+              </div>
+              <div
+                v-else-if="visibleAgentChannels.length > 0 && !isHudDragging"
+                class="absolute top-1 right-1.5 z-[18]"
+              >
+                <SignalLedStrip
+                  :channels="visibleAgentChannels"
+                  :light="isLight"
+                  variant="hud"
+                  @dismiss="dismissAgentSignal"
+                />
               </div>
 
               <!-- 悬停频谱槽右侧柔和浮现半透切歌胶囊（拖拽中自动退隐不挡视野，空白渐变处仍可拖） -->
