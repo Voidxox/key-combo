@@ -30,6 +30,7 @@ import GhostOverlay from "./components/GhostOverlay.vue";
 import SignalLedStrip from "./components/SignalLedStrip.vue";
 import StatsPanel, { type MediaInfo } from "./components/StatsPanel.vue";
 import {
+  formatSignalSourceName,
   formatSignalToast,
   getPlatformBrand,
   signalLedColor,
@@ -86,6 +87,8 @@ import {
   loadDailyRecord,
   mergeLifetimeSummary,
   mergeWeekSummaries,
+  recordAgentTransition,
+  recordAgentWorkingSecond,
   recordKeystroke,
   recordTrackKeystroke,
   recordTrackSecond,
@@ -218,6 +221,9 @@ const signalSound = ref(initial.signalSound);
 const agentChannels = ref<AgentSignalChannel[]>([]);
 const signalToastText = ref<string | null>(null);
 let signalToastTimer: number | null = null;
+const remindedAttentionKeys = new Set<string>();
+const AGENT_ATTENTION_REMIND_MS = 90_000;
+const AGENT_RELAY_FLOW_WINDOW_MS = 180_000;
 const visibleAgentChannels = computed(() => (signalEnabled.value ? agentChannels.value : []));
 const primaryAgentChannel = computed<AgentSignalChannel | null>(
   () => visibleAgentChannels.value[0] ?? null
@@ -2187,9 +2193,46 @@ onMounted(async () => {
   // 歌词进度 ticker 改为按需启停（由 applyMediaUpdate -> syncLyricTicker 控制，暂停/无播放时零唤醒）
   syncLyricTicker();
 
-  // 1 秒心流、磁带倒计时、神曲陪伴时长与空闲淡隐判定
+  // 1 秒心流、磁带倒计时、Agent 算力统计与人机接力心流保活、礼貌二次提醒与空闲淡隐判定
   flowTimerId = window.setInterval(() => {
-    const idleMs = Date.now() - lastActivityWallMs;
+    const nowWall = Date.now();
+    const idleMs = nowWall - lastActivityWallMs;
+    const activeWorkingCount = visibleAgentChannels.value.filter(
+      (c) => c.state === "working"
+    ).length;
+
+    if (activeWorkingCount > 0 && !screenLocked.value) {
+      ensureTodayBucket();
+      recordAgentWorkingSecond(todayRecord.value, activeWorkingCount);
+      if ((todayRecord.value.agent?.workingSeconds ?? 0) % 15 === 0) {
+        persistToday();
+      }
+    }
+
+    // 礼貌二次提醒：等待确认超过 90 秒仍未处理时轻敲一次温和提示音（每条事件最多补提醒一次）
+    if (signalEnabled.value && signalSound.value && !micMuted.value && !screenLocked.value) {
+      for (const ch of visibleAgentChannels.value) {
+        if (ch.state !== "attention") continue;
+        const remindKey = `${ch.id}:${ch.updatedAtMs}`;
+        if (
+          !remindedAttentionKeys.has(remindKey) &&
+          nowWall - (ch.startedAtMs || ch.updatedAtMs) >= AGENT_ATTENTION_REMIND_MS
+        ) {
+          remindedAttentionKeys.add(remindKey);
+          if (remindedAttentionKeys.size > 32) {
+            remindedAttentionKeys.clear();
+            remindedAttentionKeys.add(remindKey);
+          }
+          isIdleDimmed.value = false;
+          audioEngine.playSignalChime(
+            "attention",
+            Math.max(0.24, volume.value * 0.72),
+            getPlatformBrand(ch.source).pitchRatio
+          );
+          break;
+        }
+      }
+    }
 
     if (focusTapeRunning.value && !focusTapePaused.value) {
       if (focusTapeRemaining.value > 1) {
@@ -2231,16 +2274,21 @@ onMounted(async () => {
       !showStats.value &&
       combo.value === 0 &&
       !spectrumActive.value &&
-      !focusTapeRunning.value
+      !focusTapeRunning.value &&
+      visibleAgentChannels.value.length === 0
     ) {
       if (idleMs >= IDLE_DIM_MS) {
         isIdleDimmed.value = true;
       }
     }
 
-    if (!hasKeyActivity) return;
+    // 人机接力心流保活：等待 Agent 执行期间（3 分钟内有键鼠活动且未锁屏）不判定心流断档
+    const relayFlowActive =
+      activeWorkingCount > 0 && !screenLocked.value && idleMs <= AGENT_RELAY_FLOW_WINDOW_MS;
 
-    if (idleMs <= FLOW_IDLE_BREAK_MS) {
+    if (!hasKeyActivity && !relayFlowActive) return;
+
+    if (idleMs <= FLOW_IDLE_BREAK_MS || relayFlowActive) {
       sessionFlowSecs.value += 1;
       if (mediaInfo.value.isPlaying && mediaInfo.value.title) {
         recordTrackSecond(
@@ -2445,8 +2493,19 @@ onMounted(async () => {
     await listen<AgentSignalsPayload>("agent-signals-updated", (ev) => {
       const payload = ev.payload;
       agentChannels.value = Array.isArray(payload?.channels) ? payload.channels : [];
-      if (!signalEnabled.value) return;
       const nextState = payload?.transitionedTo;
+      if (payload?.changedSource && nextState) {
+        ensureTodayBucket();
+        recordAgentTransition(
+          todayRecord.value,
+          payload.changedSource,
+          nextState,
+          agentChannels.value.length
+        );
+        lifetimeSummary.value = mergeLifetimeSummary(pastLifetimeBase, todayRecord.value);
+        persistToday();
+      }
+      if (!signalEnabled.value) return;
       if (
         payload?.changedSource &&
         (nextState === "attention" || nextState === "done" || nextState === "error")
@@ -2462,7 +2521,7 @@ onMounted(async () => {
         signalToastTimer = window.setTimeout(() => {
           signalToastText.value = null;
         }, 4500);
-        if (signalSound.value && !micMuted.value) {
+        if (signalSound.value && !micMuted.value && !screenLocked.value) {
           audioEngine.playSignalChime(
             nextState,
             volume.value,
@@ -2578,9 +2637,21 @@ onBeforeUnmount(() => {
   for (const un of unlisteners) un();
 });
 
-function dismissAgentSignal(source: string) {
+function dismissAgentSignal(channelId: string) {
   signalToastText.value = null;
-  void invoke("dismiss_agent_signal", { source }).catch(() => undefined);
+  void invoke("dismiss_agent_signal", { source: channelId }).catch(() => undefined);
+}
+
+async function focusAgentSignal(ch: AgentSignalChannel) {
+  signalToastText.value = null;
+  try {
+    const focused = await invoke<boolean>("focus_agent_signal", { channelId: ch.id });
+    if (!focused && ch.state === "working") {
+      flashSoundToast(`未找到 ${formatSignalSourceName(ch.source)} 窗口`);
+    }
+  } catch {
+    dismissAgentSignal(ch.id);
+  }
 }
 
 function vuCellClass(index: number): string {
@@ -2652,6 +2723,7 @@ function vuCellClass(index: number): string {
       :agent-signals="visibleAgentChannels"
       @wheel.prevent="onWheelVolume"
       @exit-ghost="toggleGhostMode"
+      @focus-signal="focusAgentSignal"
       @dismiss-signal="dismissAgentSignal"
     />
 
@@ -2720,6 +2792,7 @@ function vuCellClass(index: number): string {
             :channels="visibleAgentChannels"
             :light="isLight"
             variant="capsule"
+            @focus="focusAgentSignal"
             @dismiss="dismissAgentSignal"
           />
         </div>
@@ -2893,6 +2966,7 @@ function vuCellClass(index: number): string {
             :channels="visibleAgentChannels"
             :light="isLight"
             variant="pill"
+            @focus="focusAgentSignal"
             @dismiss="dismissAgentSignal"
           />
           <button
@@ -3159,6 +3233,7 @@ function vuCellClass(index: number): string {
                   :channels="visibleAgentChannels"
                   :light="isLight"
                   variant="stage"
+                  @focus="focusAgentSignal"
                   @dismiss="dismissAgentSignal"
                 />
               </div>
@@ -3170,6 +3245,7 @@ function vuCellClass(index: number): string {
                   :channels="visibleAgentChannels"
                   :light="isLight"
                   variant="hud"
+                  @focus="focusAgentSignal"
                   @dismiss="dismissAgentSignal"
                 />
               </div>

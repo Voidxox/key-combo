@@ -2659,8 +2659,16 @@ fn emit_test_signal(
     source: String,
     state: String,
     label: Option<String>,
+    session: Option<String>,
 ) -> Vec<AgentSignalChannel> {
-    signal::apply_signal(&app, &signal_state, &source, &state, label.as_deref())
+    signal::apply_signal_with_session(
+        &app,
+        &signal_state,
+        &source,
+        session.as_deref(),
+        &state,
+        label.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -2670,6 +2678,16 @@ fn dismiss_agent_signal(
     source: Option<String>,
 ) -> Vec<AgentSignalChannel> {
     signal::dismiss_signal(&app, &signal_state, source.as_deref())
+}
+
+#[tauri::command]
+fn focus_agent_signal(
+    app: AppHandle,
+    signal_state: tauri::State<'_, Arc<SignalState>>,
+    channel_id: String,
+) -> bool {
+    let (focused, _) = signal::focus_agent_signal_channel(&app, &signal_state, &channel_id);
+    focused
 }
 
 /// 原生高帧率无模态拖拽引擎：
@@ -3003,6 +3021,7 @@ pub fn run() {
             uninstall_agent_hook,
             emit_test_signal,
             dismiss_agent_signal,
+            focus_agent_signal,
             set_hud_layout,
             begin_hud_drag,
             hide_to_tray,

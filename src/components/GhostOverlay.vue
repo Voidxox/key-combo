@@ -29,7 +29,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   exitGhost: [];
-  dismissSignal: [source: string];
+  focusSignal: [channel: AgentSignalChannel];
+  dismissSignal: [channelId: string];
 }>();
 
 const hasUrgentSignal = computed(() =>
@@ -59,6 +60,7 @@ const showGhostSignalTakeover = computed(
         :channels="agentSignals"
         :light="light"
         variant="ghost"
+        @focus="emit('focusSignal', $event)"
         @dismiss="emit('dismissSignal', $event)"
       />
     </div>
@@ -72,6 +74,7 @@ const showGhostSignalTakeover = computed(
           :channels="agentSignals"
           :light="light"
           variant="hud"
+          @focus="emit('focusSignal', $event)"
           @dismiss="emit('dismissSignal', $event)"
         />
       </div>

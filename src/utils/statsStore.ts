@@ -28,6 +28,14 @@ export interface TrackStat {
   seconds: number;
 }
 
+export interface AgentDailyStats {
+  turns: number;
+  workingSeconds: number;
+  attentionCount: number;
+  maxConcurrent: number;
+  bySource: Record<string, number>;
+}
+
 export interface DailyRecord {
   total: number;
   best: number;
@@ -39,6 +47,7 @@ export interface DailyRecord {
   kinds: KindCounts;
   categories: CategoryCounts;
   tracks: Record<string, TrackStat>;
+  agent?: AgentDailyStats;
 }
 
 export interface DaySummary {
@@ -64,6 +73,16 @@ export interface LifetimeSummary {
   activeDays: number;
 }
 
+export function createEmptyAgentStats(): AgentDailyStats {
+  return {
+    turns: 0,
+    workingSeconds: 0,
+    attentionCount: 0,
+    maxConcurrent: 0,
+    bySource: {},
+  };
+}
+
 export function createEmptyRecord(): DailyRecord {
   return {
     total: 0,
@@ -76,6 +95,7 @@ export function createEmptyRecord(): DailyRecord {
     kinds: { char: 0, space: 0, enter: 0, backspace: 0 },
     categories: { ide: 0, terminal: 0, browser: 0, chat: 0, other: 0 },
     tracks: {},
+    agent: createEmptyAgentStats(),
   };
 }
 
@@ -113,6 +133,21 @@ export function loadDailyRecord(key: string): DailyRecord {
     };
     const tracks: Record<string, TrackStat> =
       parsed.tracks && typeof parsed.tracks === "object" ? parsed.tracks : {};
+    const rawAgent = parsed.agent;
+    const agent: AgentDailyStats = {
+      turns: Number.isFinite(rawAgent?.turns) ? Number(rawAgent!.turns) : 0,
+      workingSeconds: Number.isFinite(rawAgent?.workingSeconds)
+        ? Number(rawAgent!.workingSeconds)
+        : 0,
+      attentionCount: Number.isFinite(rawAgent?.attentionCount)
+        ? Number(rawAgent!.attentionCount)
+        : 0,
+      maxConcurrent: Number.isFinite(rawAgent?.maxConcurrent)
+        ? Number(rawAgent!.maxConcurrent)
+        : 0,
+      bySource:
+        rawAgent?.bySource && typeof rawAgent.bySource === "object" ? { ...rawAgent.bySource } : {},
+    };
     return {
       total: parsed.total ?? 0,
       best: parsed.best ?? 0,
@@ -124,6 +159,7 @@ export function loadDailyRecord(key: string): DailyRecord {
       kinds,
       categories,
       tracks,
+      agent,
     };
   } catch {
     return empty;
@@ -223,6 +259,34 @@ export function recordTrackSecond(
   }
 }
 
+export function recordAgentTransition(
+  rec: DailyRecord,
+  source: string,
+  state: "working" | "attention" | "done" | "error",
+  activeCount: number
+) {
+  const agent = rec.agent ?? (rec.agent = createEmptyAgentStats());
+  if (activeCount > agent.maxConcurrent) {
+    agent.maxConcurrent = activeCount;
+  }
+  const srcKey = source.trim().toLowerCase() || "agent";
+  if (state === "done") {
+    agent.turns += 1;
+    agent.bySource[srcKey] = (agent.bySource[srcKey] ?? 0) + 1;
+  } else if (state === "attention") {
+    agent.attentionCount += 1;
+  }
+}
+
+export function recordAgentWorkingSecond(rec: DailyRecord, activeWorkingCount: number) {
+  if (activeWorkingCount <= 0) return;
+  const agent = rec.agent ?? (rec.agent = createEmptyAgentStats());
+  agent.workingSeconds += 1;
+  if (activeWorkingCount > agent.maxConcurrent) {
+    agent.maxConcurrent = activeWorkingCount;
+  }
+}
+
 export function getTopCodingTracks(rec: DailyRecord, limit = 3): RankedTrack[] {
   const scoreTrack = (t: TrackStat): number => {
     const bs = t.backspaces ?? 0;
@@ -259,7 +323,12 @@ export function computePastLifetimeBase(todayKey: string): LifetimeSummary {
       const k = localStorage.key(i);
       if (!k || k === todayKey || !dayKeyRe.test(k)) continue;
       const rec = loadDailyRecord(k);
-      if (rec.total > 0 || rec.flowSeconds > 0 || rec.completedTapes > 0) {
+      if (
+        rec.total > 0 ||
+        rec.flowSeconds > 0 ||
+        rec.completedTapes > 0 ||
+        (rec.agent?.turns ?? 0) > 0
+      ) {
         totalKeys += rec.total;
         totalFlowSeconds += rec.flowSeconds;
         if (rec.best > bestCombo) bestCombo = rec.best;
@@ -285,7 +354,11 @@ export function mergeLifetimeSummary(
   pastBase: LifetimeSummary,
   todayRec: DailyRecord
 ): LifetimeSummary {
-  const todayActive = todayRec.total > 0 || todayRec.flowSeconds > 0 || todayRec.completedTapes > 0;
+  const todayActive =
+    todayRec.total > 0 ||
+    todayRec.flowSeconds > 0 ||
+    todayRec.completedTapes > 0 ||
+    (todayRec.agent?.turns ?? 0) > 0;
   return {
     totalKeys: pastBase.totalKeys + todayRec.total,
     totalFlowSeconds: pastBase.totalFlowSeconds + todayRec.flowSeconds,

@@ -215,20 +215,29 @@ async function triggerMultiPlatformPreview() {
   try {
     await invoke("emit_test_signal", {
       source: "codex",
+      session: "key-combo",
       state: "working",
-      label: "正在修改代码...",
+      label: "key-combo · 编辑代码",
     });
     await invoke("emit_test_signal", {
       source: "agy",
+      session: "csp-ui",
       state: "done",
-      label: "单测全部通过",
+      label: "csp-ui · 单测全部通过",
     });
     await invoke("emit_test_signal", {
       source: "t3code",
+      session: "key-combo",
       state: "attention",
-      label: "等待审批命令",
+      label: "key-combo · 等待审批命令",
     });
-    showToast("已点亮 Codex + AGY + T3 Code 三平台并发态");
+    await invoke("emit_test_signal", {
+      source: "t3code",
+      session: "rjy-web",
+      state: "working",
+      label: "rjy-web · 执行命令",
+    });
+    showToast("已点亮多平台 & 同源多会话并发态");
   } catch {
     showToast("发送并发预览失败");
   }
@@ -879,7 +888,7 @@ onBeforeUnmount(() => {
           >
             <span
               v-for="ch in signalStatus?.channels ?? []"
-              :key="ch.source"
+              :key="ch.id"
               class="font-tech flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10.5px]"
               :class="isLight ? 'border-black/10 bg-white' : 'border-white/10 bg-white/[0.05]'"
             >

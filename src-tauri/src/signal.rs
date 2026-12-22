@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
@@ -15,6 +16,7 @@ const WORKING_TTL_MS: u64 = 12 * 60 * 1000;
 const DONE_TTL_MS: u64 = 45 * 1000;
 const ATTENTION_TTL_MS: u64 = 10 * 60 * 1000;
 const ERROR_TTL_MS: u64 = 5 * 60 * 1000;
+const MAX_SESSIONS_PER_SOURCE: usize = 6;
 const KEYCOMBO_HOOK_NAME: &str = "keycombo-signal";
 const KEYCOMBO_SIGNAL_FLAG: &str = "--signal";
 
@@ -55,9 +57,13 @@ impl AgentSignalKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSignalChannel {
+    pub id: String,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     pub state: AgentSignalKind,
     pub label: Option<String>,
+    pub started_at_ms: u64,
     pub updated_at_ms: u64,
 }
 
@@ -65,6 +71,7 @@ pub struct AgentSignalChannel {
 #[serde(rename_all = "camelCase")]
 pub struct AgentSignalsPayload {
     pub channels: Vec<AgentSignalChannel>,
+    pub changed_id: Option<String>,
     pub changed_source: Option<String>,
     pub transitioned_to: Option<AgentSignalKind>,
     pub changed_label: Option<String>,
@@ -101,6 +108,7 @@ pub struct SignalState {
 #[derive(Debug, Deserialize)]
 struct IncomingSignalBody {
     source: Option<String>,
+    session: Option<String>,
     state: Option<String>,
     label: Option<String>,
 }
@@ -127,6 +135,39 @@ fn sanitize_source(raw: &str) -> String {
     }
 }
 
+fn sanitize_session(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let cleaned: String = text
+        .chars()
+        .filter(|c| {
+            c.is_alphanumeric()
+                || *c == '-'
+                || *c == '_'
+                || *c == '.'
+                || *c == '/'
+                || *c == '#'
+                || *c == ' '
+        })
+        .take(24)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn make_channel_id(source: &str, session: Option<&str>) -> String {
+    match session {
+        Some(s) if !s.is_empty() => format!("{}::{}", source, s.to_ascii_lowercase()),
+        _ => source.to_string(),
+    }
+}
+
 fn sanitize_label(raw: Option<&str>) -> Option<String> {
     let text = raw?.trim();
     if text.is_empty() {
@@ -135,7 +176,7 @@ fn sanitize_label(raw: Option<&str>) -> Option<String> {
     let single_line: String = text
         .chars()
         .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
-        .take(28)
+        .take(36)
         .collect();
     let trimmed = single_line.trim();
     if trimmed.is_empty() {
@@ -143,6 +184,128 @@ fn sanitize_label(raw: Option<&str>) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+fn path_basename(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim().trim_end_matches(|c| c == '\\' || c == '/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| sanitize_session(Some(s)))
+}
+
+fn map_tool_name_to_hint(raw_tool: &str) -> Option<&'static str> {
+    let lower = raw_tool.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("ask_question") || lower.contains("approval") || lower.contains("confirm") {
+        Some("等待确认")
+    } else if lower.contains("bash")
+        || lower.contains("command")
+        || lower.contains("shell")
+        || lower.contains("exec")
+        || lower.contains("terminal")
+    {
+        Some("执行命令")
+    } else if lower.contains("edit")
+        || lower.contains("write")
+        || lower.contains("patch")
+        || lower.contains("apply")
+    {
+        Some("编辑代码")
+    } else if lower.contains("read")
+        || lower.contains("grep")
+        || lower.contains("search")
+        || lower.contains("glob")
+        || lower.contains("find")
+    {
+        Some("检索代码")
+    } else if lower.contains("web") || lower.contains("fetch") || lower.contains("browser") {
+        Some("检索资料")
+    } else if lower.contains("subagent") || lower.contains("delegate") || lower.contains("agent") {
+        Some("调度子代理")
+    } else {
+        Some("执行工具")
+    }
+}
+
+/// 从 Hook stdin JSON 中提取匿名结构化上下文（仅保留目录 basename、短会话尾号与工具类别，绝不读取 prompt 或代码正文）
+pub fn extract_hook_context_from_json(
+    raw_json: &str,
+    fallback_cwd: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let parsed = serde_json::from_str::<serde_json::Value>(raw_json).ok();
+    let cwd_from_json = parsed.as_ref().and_then(|v| {
+        v.get("cwd")
+            .or_else(|| v.get("workingDirectory"))
+            .or_else(|| v.get("workspace"))
+            .and_then(|s| s.as_str())
+    });
+    let project_name = cwd_from_json
+        .and_then(path_basename)
+        .or_else(|| fallback_cwd.and_then(path_basename));
+
+    let raw_session_id = parsed.as_ref().and_then(|v| {
+        v.get("session_id")
+            .or_else(|| v.get("sessionId"))
+            .or_else(|| v.get("conversation_id"))
+            .or_else(|| v.get("conversationId"))
+            .or_else(|| v.get("thread_id"))
+            .or_else(|| v.get("threadId"))
+            .and_then(|s| s.as_str())
+    });
+    let short_sid = raw_session_id.and_then(|sid| {
+        let alnum: String = sid.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if alnum.len() >= 4 {
+            Some(alnum[alnum.len().saturating_sub(4)..].to_ascii_lowercase())
+        } else {
+            None
+        }
+    });
+
+    let session = match (&project_name, &short_sid) {
+        (Some(proj), Some(sid)) => sanitize_session(Some(&format!("{}#{}", proj, sid))),
+        (Some(proj), None) => Some(proj.clone()),
+        (None, Some(sid)) => sanitize_session(Some(sid)),
+        (None, None) => None,
+    };
+
+    let tool_hint = parsed.as_ref().and_then(|v| {
+        v.get("tool_name")
+            .or_else(|| v.get("toolName"))
+            .or_else(|| v.get("tool"))
+            .and_then(|s| s.as_str())
+            .and_then(map_tool_name_to_hint)
+    });
+
+    let auto_label = match (&project_name, tool_hint) {
+        (Some(proj), Some(hint)) => sanitize_label(Some(&format!("{} · {}", proj, hint))),
+        (Some(proj), None) => sanitize_label(Some(proj)),
+        (None, Some(hint)) => sanitize_label(Some(hint)),
+        (None, None) => None,
+    };
+
+    (session, auto_label)
+}
+
+fn read_stdin_nonblocking_snippet() -> Option<String> {
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(1024);
+        let mut limited = std::io::stdin().take(4096);
+        if limited.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            let _ = tx.send(text);
+        }
+    });
+    rx.recv_timeout(Duration::from_millis(12)).ok()
 }
 
 fn local_app_data_dir() -> Option<PathBuf> {
@@ -185,7 +348,7 @@ fn read_active_port() -> u16 {
 }
 
 /// Fast-path CLI mode invoked by Agent hooks:
-/// `key-combo.exe --signal <source> <state> [--label <text>] [--json-ok] [--port <u16>]`
+/// `key-combo.exe --signal <source> <state> [--session <id>] [--label <text>] [--json-ok] [--port <u16>]`
 /// Runs in <15ms with zero GUI / WebView2 init and ALWAYS exits 0 so hooks never block agents.
 pub fn try_handle_cli_signal() -> bool {
     let args: Vec<String> = std::env::args().collect();
@@ -195,6 +358,7 @@ pub fn try_handle_cli_signal() -> bool {
 
     let source = args.get(pos + 1).map(|s| s.as_str()).unwrap_or("agent");
     let state = args.get(pos + 2).map(|s| s.as_str()).unwrap_or("done");
+    let mut explicit_session: Option<String> = None;
     let mut label: Option<String> = None;
     let mut json_ok = false;
     let mut explicit_port: Option<u16> = None;
@@ -202,6 +366,12 @@ pub fn try_handle_cli_signal() -> bool {
     let mut i = pos + 3;
     while i < args.len() {
         match args[i].as_str() {
+            "--session" => {
+                if let Some(val) = args.get(i + 1) {
+                    explicit_session = Some(val.clone());
+                    i += 1;
+                }
+            }
             "--label" => {
                 if let Some(val) = args.get(i + 1) {
                     label = Some(val.clone());
@@ -222,11 +392,37 @@ pub fn try_handle_cli_signal() -> bool {
         i += 1;
     }
 
+    let cwd_str = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let stdin_json = read_stdin_nonblocking_snippet();
+    let (hook_session, hook_label) = match stdin_json.as_deref() {
+        Some(raw) => extract_hook_context_from_json(raw, cwd_str.as_deref()),
+        None => (cwd_str.as_deref().and_then(path_basename), None),
+    };
+
+    let final_session = sanitize_session(explicit_session.as_deref()).or(hook_session);
+    let final_label = match (sanitize_label(label.as_deref()), hook_label) {
+        (Some(explicit), Some(ctx)) if !ctx.contains(&explicit) && !explicit.contains('·') => {
+            // 将显式状态说明（如“等待确认”）与项目名组合，保留项目上下文
+            let proj = ctx.split('·').next().map(|s| s.trim()).unwrap_or("");
+            if !proj.is_empty() && proj != explicit {
+                sanitize_label(Some(&format!("{} · {}", proj, explicit)))
+            } else {
+                Some(explicit)
+            }
+        }
+        (Some(explicit), _) => Some(explicit),
+        (None, Some(ctx)) => Some(ctx),
+        (None, None) => None,
+    };
+
     let port = explicit_port.unwrap_or_else(read_active_port);
     let payload = serde_json::json!({
         "source": sanitize_source(source),
+        "session": final_session,
         "state": state.trim().to_ascii_lowercase(),
-        "label": sanitize_label(label.as_deref()),
+        "label": final_label,
     });
     let body = payload.to_string();
     let _ = send_local_signal_request(port, &body);
@@ -264,6 +460,7 @@ fn sorted_channels(map: &HashMap<String, AgentSignalChannel>) -> Vec<AgentSignal
             .cmp(&channel_priority(&b.state))
             .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
             .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.id.cmp(&b.id))
     });
     list
 }
@@ -292,61 +489,140 @@ fn prune_expired_locked(map: &mut HashMap<String, AgentSignalChannel>, now: u64)
     map.len() != before
 }
 
-pub fn apply_signal(
+fn enforce_per_source_cap(map: &mut HashMap<String, AgentSignalChannel>, source: &str) {
+    let mut same_source: Vec<(String, u8, u64)> = map
+        .iter()
+        .filter(|(_, ch)| ch.source == source)
+        .map(|(k, ch)| (k.clone(), channel_priority(&ch.state), ch.updated_at_ms))
+        .collect();
+    if same_source.len() <= MAX_SESSIONS_PER_SOURCE {
+        return;
+    }
+    // 优先保留高优先级（attention/error/done）及最近更新的槽位
+    same_source.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)));
+    for (evict_key, _, _) in same_source.into_iter().skip(MAX_SESSIONS_PER_SOURCE) {
+        map.remove(&evict_key);
+    }
+}
+
+/// 纯状态机逻辑（供运行时与单元测试共用）
+pub fn apply_signal_to_map(
+    map: &mut HashMap<String, AgentSignalChannel>,
+    raw_source: &str,
+    raw_session: Option<&str>,
+    raw_state: &str,
+    raw_label: Option<&str>,
+    now: u64,
+) -> Option<(Vec<AgentSignalChannel>, Option<String>, Option<String>, Option<AgentSignalKind>, Option<String>)> {
+    let source = sanitize_source(raw_source);
+    let session = sanitize_session(raw_session);
+    let id = make_channel_id(&source, session.as_deref());
+    let state_lower = raw_state.trim().to_ascii_lowercase();
+    let label = sanitize_label(raw_label);
+
+    prune_expired_locked(map, now);
+
+    if state_lower == "clear" || state_lower == "idle" || state_lower == "dismiss" {
+        if source == "all" {
+            map.clear();
+        } else if session.is_some() {
+            map.remove(&id);
+        } else {
+            map.retain(|k, ch| k != &source && ch.source != source);
+        }
+        return Some((sorted_channels(map), Some(id), Some(source), None, None));
+    }
+
+    let kind = AgentSignalKind::parse(&state_lower)?;
+    let prev = map.get(&id).cloned();
+
+    // 同会话正处于等待确认态（attention）时，普通 working 心跳不静默覆盖提醒
+    if let Some(ref p) = prev {
+        if p.state == AgentSignalKind::Attention && kind == AgentSignalKind::Working {
+            return Some((sorted_channels(map), None, None, None, None));
+        }
+    }
+
+    let transitioned = match prev.as_ref() {
+        Some(p) if p.state == AgentSignalKind::Working && kind == AgentSignalKind::Working => None,
+        _ => Some(kind.clone()),
+    };
+
+    // 连续 working 心跳保留最初开始时间；进入 attention 或重新开始任务时记录当前时间
+    let started_at_ms = match prev.as_ref() {
+        Some(p) if p.state == AgentSignalKind::Working && kind == AgentSignalKind::Working => {
+            p.started_at_ms
+        }
+        Some(p) if p.state == AgentSignalKind::Attention && kind == AgentSignalKind::Attention => {
+            p.started_at_ms
+        }
+        _ => now,
+    };
+
+    // 如果新心跳没有附带 label，但同会话此前在 working 中有上下文 label，则沿用避免信息闪烁丢失
+    let effective_label = label.clone().or_else(|| {
+        prev.as_ref().and_then(|p| {
+            if kind == AgentSignalKind::Working && p.state == AgentSignalKind::Working {
+                p.label.clone()
+            } else if kind == AgentSignalKind::Done {
+                p.session.as_ref().map(|s| {
+                    let proj = s.split('#').next().unwrap_or(s);
+                    format!("{} · 已完成", proj)
+                })
+            } else {
+                None
+            }
+        })
+    });
+
+    let entry = AgentSignalChannel {
+        id: id.clone(),
+        source: source.clone(),
+        session,
+        state: kind,
+        label: effective_label.clone(),
+        started_at_ms,
+        updated_at_ms: now,
+    };
+    map.insert(id.clone(), entry);
+    enforce_per_source_cap(map, &source);
+
+    Some((
+        sorted_channels(map),
+        Some(id),
+        Some(source),
+        transitioned,
+        effective_label,
+    ))
+}
+
+pub fn apply_signal_with_session(
     app: &AppHandle,
     state: &Arc<SignalState>,
     raw_source: &str,
+    raw_session: Option<&str>,
     raw_state: &str,
     raw_label: Option<&str>,
 ) -> Vec<AgentSignalChannel> {
-    let source = sanitize_source(raw_source);
-    let state_lower = raw_state.trim().to_ascii_lowercase();
-    let label = sanitize_label(raw_label);
     let now = now_ms();
-
-    let (channels, changed_source, transitioned_to, changed_label) = {
+    let result = {
         let Ok(mut map) = state.channels.lock() else {
             return Vec::new();
         };
-        prune_expired_locked(&mut map, now);
+        apply_signal_to_map(&mut map, raw_source, raw_session, raw_state, raw_label, now)
+    };
 
-        if state_lower == "clear" || state_lower == "idle" || state_lower == "dismiss" {
-            if source == "all" {
-                map.clear();
-            } else {
-                map.remove(&source);
-            }
-            (sorted_channels(&map), Some(source), None, None)
-        } else if let Some(kind) = AgentSignalKind::parse(&state_lower) {
-            let prev = map.get(&source).cloned();
-            let transitioned = match prev.as_ref() {
-                // Always notify on non-working states (even repeated done/attention with fresh event),
-                // but avoid spamming transitions for repeated `working` heartbeats.
-                Some(p) if p.state == AgentSignalKind::Working && kind == AgentSignalKind::Working => {
-                    None
-                }
-                _ => Some(kind.clone()),
-            };
-            let entry = AgentSignalChannel {
-                source: source.clone(),
-                state: kind.clone(),
-                label: label.clone(),
-                updated_at_ms: now,
-            };
-            map.insert(source.clone(), entry);
-            (
-                sorted_channels(&map),
-                Some(source),
-                transitioned,
-                label,
-            )
-        } else {
-            return sorted_channels(&map);
-        }
+    let Some((channels, changed_id, changed_source, transitioned_to, changed_label)) = result else {
+        return state
+            .channels
+            .lock()
+            .map(|m| sorted_channels(&m))
+            .unwrap_or_default();
     };
 
     let payload = AgentSignalsPayload {
         channels: channels.clone(),
+        changed_id,
         changed_source,
         transitioned_to,
         changed_label,
@@ -355,10 +631,20 @@ pub fn apply_signal(
     channels
 }
 
+pub fn apply_signal(
+    app: &AppHandle,
+    state: &Arc<SignalState>,
+    raw_source: &str,
+    raw_state: &str,
+    raw_label: Option<&str>,
+) -> Vec<AgentSignalChannel> {
+    apply_signal_with_session(app, state, raw_source, None, raw_state, raw_label)
+}
+
 pub fn dismiss_signal(
     app: &AppHandle,
     state: &Arc<SignalState>,
-    source: Option<&str>,
+    target: Option<&str>,
 ) -> Vec<AgentSignalChannel> {
     let now = now_ms();
     let channels = {
@@ -366,11 +652,16 @@ pub fn dismiss_signal(
             return Vec::new();
         };
         prune_expired_locked(&mut map, now);
-        match source {
-            Some(src) => {
-                map.remove(&sanitize_source(src));
+        match target {
+            Some(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if map.remove(&lower).is_none() && map.remove(trimmed).is_none() {
+                    let src = sanitize_source(trimmed);
+                    map.retain(|k, ch| k != &src && ch.source != src);
+                }
             }
-            None => {
+            _ => {
                 // Clear all finished/attention/error signals; keep actively working ones
                 map.retain(|_, ch| ch.state == AgentSignalKind::Working);
             }
@@ -381,6 +672,7 @@ pub fn dismiss_signal(
         "agent-signals-updated",
         AgentSignalsPayload {
             channels: channels.clone(),
+            changed_id: None,
             changed_source: None,
             transitioned_to: None,
             changed_label: None,
@@ -394,34 +686,32 @@ pub fn handle_foreground_process(app: &AppHandle, state: &Arc<SignalState>, proc
     let sources_to_clear: &[&str] = match proc_lower {
         "t3-code.exe" => &["t3code"],
         "antigravity.exe" => &["agy"],
+        "cursor.exe" => &["cursor", "codex"],
         "windowsterminal.exe" | "wt.exe" | "powershell.exe" | "pwsh.exe" | "cmd.exe"
-        | "wezterm-gui.exe" | "alacritty.exe" | "warp.exe" | "code.exe" | "cursor.exe" => {
-            &["codex"]
-        }
+        | "wezterm-gui.exe" | "alacritty.exe" | "warp.exe" | "code.exe" => &["codex", "claude"],
         _ => &[],
     };
     if sources_to_clear.is_empty() {
         return;
     }
 
+    let now = now_ms();
     let changed = {
         let Ok(mut map) = state.channels.lock() else {
             return;
         };
         let before = map.len();
-        for src in sources_to_clear {
-            if let Some(ch) = map.get(*src) {
-                // Never clear an actively running task; only clear notifications waiting for the user's eyes.
-                if ch.state != AgentSignalKind::Working {
-                    // For terminal/IDE windows shared with Codex, only auto-clear `done` after 1.2s so
-                    // you still notice a fresh completion if you were already focused in that terminal.
-                    let age = now_ms().saturating_sub(ch.updated_at_ms);
-                    if age >= 1200 {
-                        map.remove(*src);
-                    }
-                }
+        map.retain(|_, ch| {
+            if !sources_to_clear.contains(&ch.source.as_str()) {
+                return true;
             }
-        }
+            // Never clear an actively running task; only clear notifications waiting for the user's eyes.
+            if ch.state == AgentSignalKind::Working {
+                return true;
+            }
+            // Preserve fresh notifications (<1.2s) so you still see completions even if already focused there.
+            now.saturating_sub(ch.updated_at_ms) < 1200
+        });
         if map.len() != before {
             Some(sorted_channels(&map))
         } else {
@@ -434,12 +724,200 @@ pub fn handle_foreground_process(app: &AppHandle, state: &Arc<SignalState>, proc
             "agent-signals-updated",
             AgentSignalsPayload {
                 channels,
+                changed_id: None,
                 changed_source: None,
                 transitioned_to: None,
                 changed_label: None,
             },
         );
     }
+}
+
+#[cfg(windows)]
+fn focus_host_window_for_source(source: &str, session_hint: Option<&str>) -> bool {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::System::Threading::{
+        AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+        SW_RESTORE,
+    };
+
+    let targets: &[&str] = match source {
+        "t3code" => &["t3-code.exe"],
+        "agy" => &["antigravity.exe"],
+        "cursor" => &["cursor.exe"],
+        "codex" | "claude" => &[
+            "windowsterminal.exe",
+            "wt.exe",
+            "wezterm-gui.exe",
+            "alacritty.exe",
+            "warp.exe",
+            "code.exe",
+            "cursor.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "t3-code.exe",
+        ],
+        _ => return false,
+    };
+
+    let project_hint = session_hint
+        .and_then(|s| s.split('#').next())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() >= 2);
+
+    struct SearchCtx<'a> {
+        targets: &'a [&'a str],
+        project_hint: Option<String>,
+        best_hwnd: isize,
+        best_score: i32,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut SearchCtx);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let title_len = GetWindowTextLengthW(hwnd);
+        if title_len <= 0 {
+            return BOOL(1);
+        }
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return BOOL(1);
+        };
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if !ok || size == 0 {
+            return BOOL(1);
+        }
+
+        let full_path = String::from_utf16_lossy(&buf[..size as usize]);
+        let Some(proc_name) = Path::new(&full_path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+        else {
+            return BOOL(1);
+        };
+
+        let Some(pos) = ctx.targets.iter().position(|t| *t == proc_name) else {
+            return BOOL(1);
+        };
+
+        let mut title_buf = vec![0u16; (title_len as usize + 1).min(256)];
+        let copied = GetWindowTextW(hwnd, &mut title_buf);
+        let title_lower = String::from_utf16_lossy(&title_buf[..copied as usize]).to_ascii_lowercase();
+
+        let mut score = 100 - (pos as i32) * 5;
+        if let Some(ref hint) = ctx.project_hint {
+            if title_lower.contains(hint) {
+                score += 60;
+            }
+        }
+        if !IsIconic(hwnd).as_bool() {
+            score += 10;
+        }
+        if score > ctx.best_score {
+            ctx.best_score = score;
+            ctx.best_hwnd = hwnd.0 as isize;
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = SearchCtx {
+        targets,
+        project_hint,
+        best_hwnd: 0,
+        best_score: -1,
+    };
+
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut SearchCtx as isize));
+        if ctx.best_hwnd == 0 {
+            return false;
+        }
+        let target = HWND(ctx.best_hwnd as *mut _);
+        if IsIconic(target).as_bool() {
+            let _ = ShowWindow(target, SW_RESTORE);
+        }
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(target);
+        let ok = SetForegroundWindow(target).as_bool();
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+        ok || true
+    }
+}
+
+#[cfg(not(windows))]
+fn focus_host_window_for_source(_source: &str, _session_hint: Option<&str>) -> bool {
+    false
+}
+
+/// 左键点击信号卡：优先唤起对应 Agent 宿主窗口；若该槽位是待确认/已完成/报错态则顺手消灯
+pub fn focus_agent_signal_channel(
+    app: &AppHandle,
+    state: &Arc<SignalState>,
+    channel_id: &str,
+) -> (bool, Vec<AgentSignalChannel>) {
+    let target_meta = {
+        let Ok(map) = state.channels.lock() else {
+            return (false, Vec::new());
+        };
+        map.get(channel_id)
+            .or_else(|| map.get(&channel_id.to_ascii_lowercase()))
+            .or_else(|| map.values().find(|ch| ch.source == channel_id))
+            .cloned()
+    };
+
+    let Some(ch) = target_meta else {
+        let channels = state
+            .channels
+            .lock()
+            .map(|m| sorted_channels(&m))
+            .unwrap_or_default();
+        return (false, channels);
+    };
+
+    let focused = focus_host_window_for_source(&ch.source, ch.session.as_deref());
+    let should_dismiss = ch.state != AgentSignalKind::Working;
+    let channels = if should_dismiss {
+        dismiss_signal(app, state, Some(&ch.id))
+    } else {
+        state
+            .channels
+            .lock()
+            .map(|m| sorted_channels(&m))
+            .unwrap_or_default()
+    };
+    (focused, channels)
 }
 
 pub fn spawn_signal_server(app: AppHandle, state: Arc<SignalState>) {
@@ -463,6 +941,7 @@ pub fn spawn_signal_server(app: AppHandle, state: Arc<SignalState>) {
                 "agent-signals-updated",
                 AgentSignalsPayload {
                     channels,
+                    changed_id: None,
                     changed_source: None,
                     transitioned_to: None,
                     changed_label: None,
@@ -585,6 +1064,7 @@ fn handle_http_client(
 
     if path == "/signal" && (method == "POST" || method == "GET") {
         let mut source = query_param(query, "source");
+        let mut session = query_param(query, "session");
         let mut sig_state = query_param(query, "state");
         let mut label = query_param(query, "label");
 
@@ -593,6 +1073,9 @@ fn handle_http_client(
             if let Ok(parsed) = serde_json::from_str::<IncomingSignalBody>(trimmed) {
                 if source.is_none() {
                     source = parsed.source;
+                }
+                if session.is_none() {
+                    session = parsed.session;
                 }
                 if sig_state.is_none() {
                     sig_state = parsed.state;
@@ -605,7 +1088,7 @@ fn handle_http_client(
 
         let src = source.as_deref().unwrap_or("build");
         let st = sig_state.as_deref().unwrap_or("done");
-        apply_signal(app, state, src, st, label.as_deref());
+        apply_signal_with_session(app, state, src, session.as_deref(), st, label.as_deref());
         write_http_json(&mut stream, "200 OK", "{\"ok\":true}");
         return;
     }
@@ -1124,5 +1607,81 @@ mod tests {
                 .unwrap();
         assert!(uninstalled.contains("\"custom-lint\""));
         assert!(!uninstalled.contains("\"keycombo-signal\""));
+    }
+
+    #[test]
+    fn multi_session_slots_keep_concurrent_tasks_and_protect_attention() {
+        let mut map = HashMap::new();
+        // 同平台两个项目并发运行互不覆盖
+        let (chs, _, _, tr1, _) = apply_signal_to_map(
+            &mut map,
+            "t3code",
+            Some("key-combo"),
+            "working",
+            Some("key-combo · 执行命令"),
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(chs.len(), 1);
+        assert_eq!(tr1, Some(AgentSignalKind::Working));
+
+        let (chs, _, _, _, _) = apply_signal_to_map(
+            &mut map,
+            "t3code",
+            Some("csp-ui"),
+            "attention",
+            Some("csp-ui · 等待确认"),
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(chs.len(), 2);
+        // attention 优先级高于 working，应排在首位
+        assert_eq!(chs[0].id, "t3code::csp-ui");
+        assert_eq!(chs[0].state, AgentSignalKind::Attention);
+        assert_eq!(chs[1].id, "t3code::key-combo");
+
+        // 连续 working 心跳应保持最初 started_at_ms
+        let (chs, _, _, tr_hb, _) = apply_signal_to_map(
+            &mut map,
+            "t3code",
+            Some("key-combo"),
+            "working",
+            None,
+            8_000,
+        )
+        .unwrap();
+        assert_eq!(tr_hb, None);
+        let kc = chs.iter().find(|c| c.id == "t3code::key-combo").unwrap();
+        assert_eq!(kc.started_at_ms, 1_000);
+        assert_eq!(kc.updated_at_ms, 8_000);
+        assert_eq!(kc.label.as_deref(), Some("key-combo · 执行命令"));
+
+        // 同会话处于 attention 时，普通 working 心跳不可静默冲掉审批提醒
+        let (chs, _, _, tr_guard, _) = apply_signal_to_map(
+            &mut map,
+            "t3code",
+            Some("csp-ui"),
+            "working",
+            Some("csp-ui · 执行工具"),
+            9_000,
+        )
+        .unwrap();
+        assert_eq!(tr_guard, None);
+        let csp = chs.iter().find(|c| c.id == "t3code::csp-ui").unwrap();
+        assert_eq!(csp.state, AgentSignalKind::Attention);
+    }
+
+    #[test]
+    fn extract_hook_context_reads_project_session_and_anonymous_tool_only() {
+        let raw = r#"{
+            "session_id": "abc123-def987",
+            "cwd": "D:\\vibecoding\\key-combo",
+            "tool_name": "run_command",
+            "prompt": "secret user prompt must never appear"
+        }"#;
+        let (session, label) = extract_hook_context_from_json(raw, None);
+        assert_eq!(session.as_deref(), Some("key-combo#f987"));
+        assert_eq!(label.as_deref(), Some("key-combo · 执行命令"));
+        assert!(!label.unwrap().contains("secret"));
     }
 }

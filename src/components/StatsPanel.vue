@@ -2528,6 +2528,18 @@ onBeforeUnmount(() => {
           <span>退格 {{ kindShare.backPct }}%</span>
         </div>
         <div
+          v-if="today.agent && (today.agent.turns > 0 || today.agent.workingSeconds > 0)"
+          class="font-tech flex items-center justify-between border-t pt-1 text-[8.5px] leading-none"
+          :class="isLight ? 'border-black/[0.06] text-zinc-600' : 'border-white/[0.06] text-zinc-300'"
+        >
+          <span class="font-semibold" :style="{ color: accentHex }">AI 协奏</span>
+          <span class="tabular-nums">
+            {{ today.agent.turns }} 回合 · 算力 {{ formatFlowDuration(today.agent.workingSeconds) }}
+            <template v-if="today.agent.maxConcurrent > 1"> · 并行 ×{{ today.agent.maxConcurrent }}</template>
+            <template v-if="today.agent.attentionCount > 0"> · 拍板 {{ today.agent.attentionCount }}</template>
+          </span>
+        </div>
+        <div
           class="font-tech flex items-center justify-between border-t pt-1 text-[8.5px] leading-none text-zinc-500"
           :class="isLight ? 'border-black/[0.06]' : 'border-white/[0.06]'"
         >

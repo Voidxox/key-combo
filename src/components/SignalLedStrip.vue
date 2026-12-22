@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import AgentBrandIcon from "./AgentBrandIcon.vue";
 import {
   formatSignalBadge,
   formatSignalDefaultSubtext,
+  formatSignalElapsed,
+  formatSignalSessionShort,
   formatSignalSourceName,
   formatSignalStateText,
   getPlatformBrand,
@@ -19,17 +21,61 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  dismiss: [source: string];
+  focus: [channel: AgentSignalChannel];
+  dismiss: [channelId: string];
 }>();
 
 const primary = computed<AgentSignalChannel | null>(() => props.channels[0] ?? null);
 const siblings = computed<AgentSignalChannel[]>(() => props.channels.slice(1, 3));
+const overflowCount = computed(() => Math.max(0, props.channels.length - 3));
+const sameSourceCount = computed(() => {
+  if (!primary.value) return 0;
+  return props.channels.filter((c) => c.source === primary.value!.source).length;
+});
+
+const nowMs = ref(Date.now());
+let timerId: number | null = null;
+const needsLiveClock = computed(() =>
+  props.channels.some((c) => c.state === "working" || c.state === "attention")
+);
+
+watch(
+  needsLiveClock,
+  (active) => {
+    if (timerId !== null) {
+      window.clearInterval(timerId);
+      timerId = null;
+    }
+    if (active) {
+      nowMs.value = Date.now();
+      timerId = window.setInterval(() => {
+        nowMs.value = Date.now();
+      }, 1000);
+    }
+  },
+  { immediate: true }
+);
+
+onBeforeUnmount(() => {
+  if (timerId !== null) {
+    window.clearInterval(timerId);
+    timerId = null;
+  }
+});
+
+function elapsedText(ch: AgentSignalChannel): string {
+  if (ch.state !== "working" && ch.state !== "attention") return "";
+  return formatSignalElapsed(ch.startedAtMs || ch.updatedAtMs, nowMs.value);
+}
 
 function channelTooltip(ch: AgentSignalChannel): string {
   const name = formatSignalSourceName(ch.source);
+  const sess = formatSignalSessionShort(ch.session);
   const state = ch.label?.trim() || formatSignalStateText(ch.state);
-  const suffix = ch.state === "working" ? "（点击清除）" : "（点击消灯）";
-  return `${name} · ${state}${suffix}`;
+  const elapsed = elapsedText(ch);
+  const head = sess && !state.includes(sess) ? `${name} (${sess})` : name;
+  const clock = elapsed ? ` · ${elapsed}` : "";
+  return `${head} · ${state}${clock}（左键切回窗口 · 右键消灯）`;
 }
 
 function stateBadgeStyle(ch: AgentSignalChannel) {
@@ -87,12 +133,13 @@ function stateBorderTone(state: AgentSignalKind, source: string): string {
     "
     @dblclick.stop
   >
-    <!-- 左侧主通道点击区域：品牌徽标瓷砖 + Codex 两行信息层级 -->
+    <!-- 左侧主通道点击区域：左键直达窗口，右键消灯 -->
     <button
       type="button"
       class="flex min-w-0 flex-1 items-center gap-2 text-left"
       :title="channelTooltip(primary)"
-      @click.stop="emit('dismiss', primary.source)"
+      @click.stop="emit('focus', primary)"
+      @contextmenu.prevent.stop="emit('dismiss', primary.id)"
     >
       <!-- 平台专属品牌徽标方片（绿=Codex / 紫=AGY / 蓝=T3 Code） -->
       <div
@@ -115,7 +162,7 @@ function stateBorderTone(state: AgentSignalKind, source: string): string {
         />
       </div>
 
-      <!-- 平台名称 + 语义状态胶囊 + 副标题 -->
+      <!-- 平台名称 + 并发数 + 语义状态胶囊 + 实时耗时 + 副标题 -->
       <div class="flex min-w-0 flex-1 flex-col justify-center">
         <div class="flex items-center gap-1.5">
           <span
@@ -125,10 +172,24 @@ function stateBorderTone(state: AgentSignalKind, source: string): string {
             {{ formatSignalSourceName(primary.source) }}
           </span>
           <span
+            v-if="sameSourceCount > 1"
+            class="font-tech shrink-0 rounded-[4px] px-1 py-[1px] text-[8px] leading-none font-bold tabular-nums"
+            :class="light ? 'bg-black/[0.08] text-zinc-700' : 'bg-white/[0.12] text-zinc-200'"
+          >
+            ×{{ sameSourceCount }}
+          </span>
+          <span
             class="font-tech shrink-0 rounded-[4px] border px-1.5 py-[1px] text-[8.5px] leading-none font-semibold"
             :style="stateBadgeStyle(primary)"
           >
             {{ formatSignalStateText(primary.state) }}
+          </span>
+          <span
+            v-if="elapsedText(primary)"
+            class="font-tech shrink-0 text-[9px] leading-none font-medium tabular-nums"
+            :class="light ? 'text-zinc-500' : 'text-zinc-400'"
+          >
+            {{ elapsedText(primary) }}
           </span>
         </div>
         <div
@@ -140,16 +201,17 @@ function stateBorderTone(state: AgentSignalKind, source: string): string {
       </div>
     </button>
 
-    <!-- 右侧：并发多平台小徽标 + 主状态动画图元（Codex 旋转弧 / 琥珀脉冲 / 绿勾 / 红叉） -->
+    <!-- 右侧：并发多会话小徽标 + 主状态动画图元（点击直接消灯） -->
     <div class="flex shrink-0 items-center gap-1.5">
       <button
         v-for="sib in siblings"
-        :key="sib.source"
+        :key="sib.id"
         type="button"
         class="relative flex h-[22px] items-center gap-1 rounded-[6px] border px-1.5 transition-opacity hover:opacity-100"
         :style="brandTileStyle(sib.source)"
         :title="channelTooltip(sib)"
-        @click.stop="emit('dismiss', sib.source)"
+        @click.stop="emit('focus', sib)"
+        @contextmenu.prevent.stop="emit('dismiss', sib.id)"
       >
         <AgentBrandIcon :source="sib.source" :size="11" />
         <span
@@ -164,13 +226,21 @@ function stateBorderTone(state: AgentSignalKind, source: string): string {
           :style="{ backgroundColor: stateGlyphColor(sib) }"
         />
       </button>
+      <span
+        v-if="overflowCount > 0"
+        class="font-tech rounded-[5px] px-1 py-[2px] text-[8.5px] leading-none font-semibold tabular-nums"
+        :class="light ? 'bg-black/[0.06] text-zinc-600' : 'bg-white/[0.08] text-zinc-300'"
+        :title="`还有 ${overflowCount} 个并发 Agent 会话`"
+      >
+        +{{ overflowCount }}
+      </span>
 
-      <!-- Codex 风格主状态动态徽标 -->
+      <!-- Codex 风格主状态动态徽标（点击消灯） -->
       <button
         type="button"
         class="relative flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full transition-transform hover:scale-105"
-        :title="channelTooltip(primary)"
-        @click.stop="emit('dismiss', primary.source)"
+        :title="`点击消灯 · ${formatSignalSourceName(primary.source)}`"
+        @click.stop="emit('dismiss', primary.id)"
       >
         <!-- Working: Codex 顺滑旋转弧环 -->
         <svg
@@ -250,13 +320,14 @@ function stateBorderTone(state: AgentSignalKind, source: string): string {
   >
     <button
       v-for="ch in channels.slice(0, 2)"
-      :key="ch.source"
+      :key="ch.id"
       type="button"
-      class="flex h-[28px] max-w-[290px] items-center gap-2 rounded-full border px-2.5 shadow-md backdrop-blur-md transition-transform hover:scale-[1.02]"
+      class="flex h-[28px] max-w-[296px] items-center gap-2 rounded-full border px-2.5 shadow-md backdrop-blur-md transition-transform hover:scale-[1.02]"
       :class="light ? 'bg-[#f7f5f0]/92 text-zinc-900' : 'bg-[#12151e]/92 text-zinc-50'"
       :style="{ borderColor: stateBorderTone(ch.state, ch.source) }"
       :title="channelTooltip(ch)"
-      @click.stop="emit('dismiss', ch.source)"
+      @click.stop="emit('focus', ch)"
+      @contextmenu.prevent.stop="emit('dismiss', ch.id)"
     >
       <span
         class="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[5px] border"
@@ -272,6 +343,12 @@ function stateBorderTone(state: AgentSignalKind, source: string): string {
         :style="{ color: stateGlyphColor(ch) }"
       >
         {{ ch.label?.trim() || formatSignalStateText(ch.state) }}
+      </span>
+      <span
+        v-if="elapsedText(ch)"
+        class="font-tech shrink-0 text-[9px] tabular-nums opacity-70"
+      >
+        {{ elapsedText(ch) }}
       </span>
       <svg
         v-if="ch.state === 'working'"
@@ -314,7 +391,7 @@ function stateBorderTone(state: AgentSignalKind, source: string): string {
   >
     <button
       v-for="ch in channels.slice(0, 3)"
-      :key="ch.source"
+      :key="ch.id"
       type="button"
       class="flex items-center gap-1 rounded-[6px] border backdrop-blur-sm transition-transform hover:scale-105"
       :class="
@@ -328,7 +405,8 @@ function stateBorderTone(state: AgentSignalKind, source: string): string {
       "
       :style="{ borderColor: stateBorderTone(ch.state, ch.source) }"
       :title="channelTooltip(ch)"
-      @click.stop="emit('dismiss', ch.source)"
+      @click.stop="emit('focus', ch)"
+      @contextmenu.prevent.stop="emit('dismiss', ch.id)"
     >
       <AgentBrandIcon :source="ch.source" :size="11" />
       <span v-if="variant === 'hud'" class="font-tech leading-none">

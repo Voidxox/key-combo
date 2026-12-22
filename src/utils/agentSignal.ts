@@ -1,14 +1,18 @@
 export type AgentSignalKind = "working" | "attention" | "done" | "error";
 
 export interface AgentSignalChannel {
+  id: string;
   source: string;
+  session?: string | null;
   state: AgentSignalKind;
   label?: string | null;
+  startedAtMs: number;
   updatedAtMs: number;
 }
 
 export interface AgentSignalsPayload {
   channels: AgentSignalChannel[];
+  changedId?: string | null;
   changedSource?: string | null;
   transitionedTo?: AgentSignalKind | null;
   changedLabel?: string | null;
@@ -137,14 +141,29 @@ export function formatSignalStateText(state: AgentSignalKind): string {
 export function formatSignalDefaultSubtext(state: AgentSignalKind): string {
   switch (state) {
     case "working":
-      return "正在思考与执行工具...";
+      return "正在思考与执行工具 · 点击切窗";
     case "attention":
-      return "需要你的确认或输入 · 点击消灯";
+      return "需要你的确认或输入 · 左键切窗 / 右键消灯";
     case "done":
-      return "回合已结束 · 点击消灯";
+      return "回合已结束 · 左键切窗 / 右键消灯";
     case "error":
-      return "任务异常中止 · 点击消灯";
+      return "任务异常中止 · 左键切窗 / 右键消灯";
   }
+}
+
+export function formatSignalElapsed(startedAtMs: number, nowMs: number): string {
+  if (!Number.isFinite(startedAtMs) || startedAtMs <= 0) return "";
+  const secs = Math.max(0, Math.floor((nowMs - startedAtMs) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+export function formatSignalSessionShort(session?: string | null): string {
+  if (!session) return "";
+  const proj = session.split("#")[0]?.trim() || session.trim();
+  return proj.slice(0, 14);
 }
 
 export function signalLedColor(state: AgentSignalKind): string {

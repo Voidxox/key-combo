@@ -1,6 +1,6 @@
 [package]
 name = "key-combo"
-version = "4.0.0"
+version = "4.1.0"
 description = "Minimalist global coding combo HUD & mechanical/synth audio widget"
 authors = ["Voidxox"]
 edition = "2021"

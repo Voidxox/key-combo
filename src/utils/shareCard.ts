@@ -193,13 +193,14 @@ export async function exportDailyShareCard(
   ctx.textAlign = "left";
 
   // 3. 四格核心指标卡（中文主标题 + 大号数据 + 底部微洞察）
+  const agentTurns = today.agent?.turns ?? 0;
   const flowDisplay = formatFlowDurationZh(today.flowSeconds);
   const metrics = [
     {
       label: "今日击键",
       value: formatShortCount(today.total),
       unit: "",
-      sub: `换行 ${today.kinds.enter} 次`,
+      sub: agentTurns > 0 ? `AI 协奏 ${agentTurns} 回合` : `换行 ${today.kinds.enter} 次`,
       accent: false,
     },
     {
